@@ -1,0 +1,114 @@
+# SyncLab
+
+A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, or web page together, scheduled against one server clock (about 100 ms on a local network).
+
+One show server owns the cue list, the standby cue, and the clock. Controllers and outputs are browsers that talk only to that server, so two operators cannot double-fire the same cue.
+
+## Roles
+
+- **Show server.** One Node process. Stores the show, serves uploaded media, and is the only writer of live state.
+- **Controller.** Any number of browsers on `/`. Shared cue list, cue editor, GO, and panic. Each operator sets a display name so the others can see who is connected.
+- **Output.** Any number of browsers on `/out/<output-id>`, usually fullscreen on the show machines. Every machine opened on the same URL plays the same thing, so a spare laptop can mirror a screen.
+
+## What a cue does
+
+A show is an ordered list. One cue is **standby**: the cue GO will fire. After it fires, the next cue becomes standby. Double-click a cue, or use **Standby** in the inspector, to move the pointer.
+
+Each cue has a name and one or more actions. An action targets one output and is one of:
+
+- image
+- video (loop, volume)
+- audio (loop, volume)
+- web page URL
+- blackout (clear that output)
+
+One GO applies every action in the cue at the same instant. An output the cue does not mention keeps what it is already showing.
+
+When standby changes, each involved output **arms**: it fetches and decodes the file, or loads the page, before GO. The controller shows which outputs are still loading or offline. GO is still allowed if a machine is late; that machine starts as soon as it can.
+
+The fire message carries a server time slightly ahead of now. Each output keeps a smoothed offset from the server clock and waits until that time. If the message arrives late, it plays immediately. Press **D** on an output to hide the on-screen sync readout.
+
+**Panic** clears every output and stops sound. The standby pointer stays where it is. A machine that refreshes or rejoins receives the current look and catches up instead of waiting for the next GO.
+
+Browsers require one click or keypress on the output page before video, audio, or fullscreen will run. The output page stays on that gate until it is unlocked, then stays black until the first cue.
+
+There are no accounts. The app is meant for a trusted LAN.
+
+## Requirements
+
+- [Node.js](https://nodejs.org/) current LTS
+- Machines on the same network as the show server
+
+## Run in development
+
+```bash
+cd web-app
+npm install
+npm run dev
+```
+
+- Controller: [http://localhost:5173](http://localhost:5173)
+- API, media, and WebSocket: port **8787** (Vite proxies `/api`, `/media`, and `/ws`)
+
+The server prints LAN addresses on startup. Open those on other machines, using the Vite port **5173** while developing. Each output card on the controller shows the URL to open, for example `http://192.168.1.20:5173/out/stage-left`.
+
+Other scripts, from `web-app`:
+
+| Script | What it does |
+| --- | --- |
+| `npm run server` | Show server only, with reload |
+| `npm run web` | Vite only |
+| `npm run build` | Build the React app into `web-app/dist` |
+| `npm start` | Show server without reload; serves `dist` when it exists |
+| `npm run check` | Typecheck |
+| `npm run verify` | Sync and cue-folding checks against a temporary server |
+
+## Run with Docker
+
+From the repository root:
+
+```bash
+docker compose up --build
+```
+
+Open [http://localhost:8787](http://localhost:8787). The show file and uploads are stored in `web-app/data` on the host (`DATA_DIR=/data` inside the container).
+
+## Run a production build without Docker
+
+```bash
+cd web-app
+npm install
+npm run build
+npm start
+```
+
+The controller and the output pages are then both served on port **8787**.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `8787` | HTTP and WebSocket port |
+| `HOST` | `0.0.0.0` | Bind address |
+| `DATA_DIR` | `web-app/data` | Directory for `show.json` and `media/` |
+
+## Using a show
+
+1. Open the controller and set your name in the top bar.
+2. Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen.
+3. Add cues. In the inspector, add an action, pick the output and the kind, then upload a file or paste a web URL. Image, video, and audio uploads are limited to 1 GB. Accepted extensions: png, jpg, jpeg, gif, webp, svg, bmp, mp4, webm, mov, m4v, mp3, wav, ogg, m4a, aac, flac.
+4. Select the standby cue. **GO** or **Space** fires it. The first of two simultaneous GO presses wins; the other is ignored.
+5. **Panic** blacks out every output and stops audio without moving standby.
+
+Uploads are written to `web-app/data/media/` and referenced from `web-app/data/show.json`. That directory is the whole show: copy it to move a show to another machine.
+
+## Layout
+
+```
+web-app/
+  server/     HTTP, WebSocket, show store, media upload
+  shared/     Message and cue types used by the server and both UIs
+  web/        Vite + React controller (/) and output (/out/:id)
+  data/       show.json and uploaded media
+docker-compose.yml
+```
+
+Design notes for the sync model live in [PLAN.md](PLAN.md).
