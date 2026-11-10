@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <rect width="274.286" height="920" fill="#ffffff"/>
+  <rect x="274.286" width="274.286" height="920" fill="#c8c800"/>
+  <rect x="548.571" width="274.286" height="920" fill="#00c8c8"/>
+  <rect x="822.857" width="274.286" height="920" fill="#00c800"/>
+  <rect x="1097.143" width="274.286" height="920" fill="#c800c8"/>
+  <rect x="1371.429" width="274.286" height="920" fill="#c80000"/>
+  <rect x="1645.714" width="274.286" height="920" fill="#0000c8"/>
+  <rect y="920" width="1920" height="160" fill="#05070a"/>
+  <text x="80" y="1012" fill="#f0b429" font-family="Segoe UI, sans-serif" font-size="54">SyncLab color bars</text>
+</svg>

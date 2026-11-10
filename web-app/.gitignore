@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+data/show.json
+data/show.json.tmp
+data/media/*
+!data/media/bars.svg
+!data/media/.gitkeep
