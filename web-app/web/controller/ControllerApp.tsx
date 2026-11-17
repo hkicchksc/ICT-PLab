@@ -1,10 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  DEFAULT_AUTO_AFTER_MS,
+  DEFAULT_FADE_MS,
+  MAX_AUTO_AFTER_MS,
+  MAX_FADE_MS,
+  actionSummary,
+  clampFadeMs,
+  cueWarnings,
+  isOscAddress,
+  isOscHost,
   isSafeSrc,
+  mediaKindsFor,
+  outputKindOf,
+  type ActionPatch,
   type Cue,
   type CueAction,
+  type CueContinue,
   type LiveSnapshot,
   type MediaKind,
+  type MidiMessageKind,
+  type OscArg,
+  type OscArgType,
+  type OutputKind,
   type OutputLook,
   type OutputPresence,
   type ShowFile,
@@ -15,9 +32,25 @@ const OPERATOR_KEY = 'synclab.operator'
 
 function mediaLabel(action: CueAction | null): string | null {
   if (!action) return null
-  if (action.kind === 'blackout') return 'Blackout'
-  if (action.kind === 'webpage') return action.src || 'Web page'
-  return action.fileName || action.src || action.kind
+  return actionSummary(action)
+}
+
+const KIND_LABEL: Record<MediaKind, string> = {
+  image: 'Image',
+  video: 'Video',
+  audio: 'Audio',
+  webpage: 'Web page',
+  blackout: 'Blackout',
+  osc: 'OSC',
+  midi: 'MIDI',
+  fade: 'Fade',
+  title: 'Title',
+}
+
+function devicePill(kind: OutputKind, presence: OutputPresence | undefined): { text: string; tone: string } {
+  if (!presence || presence.arm === 'holding') return { text: 'Idle', tone: 'holding' }
+  if (presence.arm === 'armed') return { text: 'Ready', tone: 'armed' }
+  return { text: kind === 'osc' ? 'Set address' : 'Choose port', tone: 'loading' }
 }
 
 function lookLabel(look: OutputLook | null): string {
@@ -32,6 +65,34 @@ function presenceLabel(presence: OutputPresence): { text: string; tone: string }
   if (presence.arm === 'armed') return { text: `Armed${extra}`, tone: 'armed' }
   if (presence.arm === 'loading') return { text: `Loading${extra}`, tone: 'loading' }
   return { text: `Holding${extra}`, tone: 'holding' }
+}
+
+function formatSeconds(ms: number): string {
+  const seconds = ms / 1000
+  const text = Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1)
+  return `${text}s`
+}
+
+function formatRemain(ms: number): string {
+  const seconds = Math.max(0, ms) / 1000
+  const text = seconds >= 10 ? String(Math.ceil(seconds)) : seconds.toFixed(1)
+  return `${text}s`
+}
+
+function followMark(cue: Cue, cues: Cue[]): string | null {
+  const target = cue.loopToCueId ? cues.findIndex((item) => item.id === cue.loopToCueId) : -1
+  const targetName = target >= 0 ? `${target + 1} ${cues[target].name}` : ''
+  if (cue.continue === 'follow') return targetName ? `Follow → ${targetName}` : 'Follow'
+  if (cue.continue !== 'auto') return null
+  const after = formatSeconds(cue.autoAfterMs ?? 0)
+  if (!targetName) return `Auto ${after}`
+  return `Loop → ${targetName} · ${after}`
+}
+
+function followMode(cue: Cue): 'wait' | 'auto' | 'follow' | 'loop' {
+  if (cue.continue === 'follow') return 'follow'
+  if (cue.continue !== 'auto') return 'wait'
+  return cue.loopToCueId ? 'loop' : 'auto'
 }
 
 function acceptFor(kind: MediaKind): string {
@@ -61,6 +122,9 @@ export function ControllerApp() {
   const [uploadingId, setUploadingId] = useState<string | null>(null)
   const [operator, setOperator] = useState(() => localStorage.getItem(OPERATOR_KEY) || 'Operator')
   const [outputDraft, setOutputDraft] = useState('')
+  const [outputKind, setOutputKind] = useState<OutputKind>('screen')
+  const [skew, setSkew] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
 
   const send = useCallback((msg: Parameters<ShowSocket['send']>[0]) => {
     sockRef.current?.send(msg)
@@ -84,6 +148,7 @@ export function ControllerApp() {
           }
         }
         knownCueIds.current = new Set(msg.show.cues.map((cue) => cue.id))
+        setSkew(msg.serverNow - Date.now())
         setShow(msg.show)
         setLive(msg.live)
       },
@@ -121,6 +186,15 @@ export function ControllerApp() {
     document.querySelector('[data-standby="true"]')?.scrollIntoView({ block: 'nearest' })
   }, [live?.standbyCueId])
 
+  const pendingCueId = live?.pendingAuto?.cueId ?? null
+  const fadingUntil = live?.fadingUntil ?? null
+  useEffect(() => {
+    if (!pendingCueId && !fadingUntil) return
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), 200)
+    return () => window.clearInterval(id)
+  }, [pendingCueId, fadingUntil])
+
   const standby = show?.cues.find((cue) => cue.id === live?.standbyCueId) ?? null
   const selected = show?.cues.find((cue) => cue.id === selectedId) ?? null
 
@@ -129,25 +203,41 @@ export function ControllerApp() {
     send({ type: 'go', cueId: live.standbyCueId })
   }, [live?.standbyCueId, send, status])
 
+  const fadeOrCut = useCallback(() => {
+    if (status !== 'open') return
+    const until = live?.fadingUntil
+    if (until && until > Date.now() + skew) send({ type: 'panic' })
+    else send({ type: 'fadeStop' })
+  }, [live?.fadingUntil, send, skew, status])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.code !== 'Space' || event.repeat) return
       const target = event.target as HTMLElement | null
       if (target?.closest('input, textarea, select')) return
-      event.preventDefault()
-      go()
+      if (event.code === 'Space' && !event.repeat) {
+        event.preventDefault()
+        go()
+      }
+      if (event.code === 'Escape' && !event.repeat) {
+        event.preventDefault()
+        fadeOrCut()
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [go])
+  }, [fadeOrCut, go])
 
   const targetIds = new Set(standby?.actions.map((action) => action.outputId) ?? [])
   const nameOf = (outputId: string) => show?.outputs.find((output) => output.id === outputId)?.name ?? outputId
+  const kindOfId = (outputId: string) => outputKindOf(show?.outputs.find((output) => output.id === outputId) ?? { kind: 'screen' })
   const loadingNames = (live?.outputs ?? [])
-    .filter((output) => targetIds.has(output.outputId) && output.clients > 0 && output.arm === 'loading')
+    .filter((output) => targetIds.has(output.outputId) && kindOfId(output.outputId) === 'screen' && output.clients > 0 && output.arm === 'loading')
+    .map((output) => nameOf(output.outputId))
+  const setupNames = (live?.outputs ?? [])
+    .filter((output) => targetIds.has(output.outputId) && kindOfId(output.outputId) !== 'screen' && output.arm === 'loading')
     .map((output) => nameOf(output.outputId))
   const offlineNames = (live?.outputs ?? [])
-    .filter((output) => targetIds.has(output.outputId) && output.clients === 0)
+    .filter((output) => targetIds.has(output.outputId) && kindOfId(output.outputId) === 'screen' && output.clients === 0)
     .map((output) => nameOf(output.outputId))
 
   async function upload(cueId: string, actionId: string, file: File) {
@@ -185,8 +275,19 @@ export function ControllerApp() {
               className="show-name"
               value={show.name}
               ariaLabel="Show name"
+              disabled={!!show.locked}
               onCommit={(name) => send({ type: 'renameShow', name })}
             />
+          )}
+          {show && (
+            <button
+              type="button"
+              className="text-btn"
+              disabled={status !== 'open'}
+              onClick={() => send({ type: 'setLocked', locked: !show.locked })}
+            >
+              {show.locked ? 'Unlock' : 'Lock'}
+            </button>
           )}
         </div>
         <div className="presence">
@@ -219,6 +320,7 @@ export function ControllerApp() {
             <button
               type="button"
               className="text-btn"
+              disabled={!!show?.locked}
               onClick={() => {
                 selectNew.current = true
                 send({ type: 'addCue' })
@@ -231,6 +333,11 @@ export function ControllerApp() {
             {show?.cues.map((cue, index) => {
               const isStandby = cue.id === live?.standbyCueId
               const isSelected = cue.id === selectedId
+              const mark = followMark(cue, show.cues)
+              const warnings = cueWarnings(cue, show.outputs, live?.midiPorts ?? [])
+              const waiting = live?.pendingAuto?.cueId === cue.id ? live.pendingAuto : null
+              const remain = waiting && !waiting.followCueId ? waiting.goAt - (now + skew) : null
+              const followWait = waiting?.followCueId ? 'when media ends' : ''
               return (
                 <div
                   key={cue.id}
@@ -239,17 +346,32 @@ export function ControllerApp() {
                 >
                   <button type="button" className="cue-main" onClick={() => setSelectedId(cue.id)} onDoubleClick={() => send({ type: 'setStandby', cueId: cue.id })}>
                     <span className="num">{index + 1}</span>
-                    <span className="cue-name">{cue.name}</span>
+                    <span className="cue-text">
+                      <span className="cue-name">{cue.name}</span>
+                      {cue.note && <span className="cue-note">{cue.note}</span>}
+                      {(mark || remain !== null || followWait) && (
+                        <span className="cue-follow">
+                          {mark}
+                          {mark && (remain !== null || followWait) ? ' · ' : ''}
+                          {remain !== null ? `in ${formatRemain(remain)}` : followWait}
+                        </span>
+                      )}
+                    </span>
+                    {warnings.length > 0 && (
+                      <span className="warn-badge" title={warnings.join('\n')}>
+                        {warnings.length}
+                      </span>
+                    )}
                     {isStandby && <span className="stby">STBY</span>}
                   </button>
                   <div className="nudge">
-                    <button type="button" aria-label="Move cue up" disabled={index === 0} onClick={() => send({ type: 'moveCue', cueId: cue.id, direction: 'up' })}>
+                    <button type="button" aria-label="Move cue up" disabled={!!show.locked || index === 0} onClick={() => send({ type: 'moveCue', cueId: cue.id, direction: 'up' })}>
                       ↑
                     </button>
                     <button
                       type="button"
                       aria-label="Move cue down"
-                      disabled={!show || index === show.cues.length - 1}
+                      disabled={!!show.locked || !show || index === show.cues.length - 1}
                       onClick={() => send({ type: 'moveCue', cueId: cue.id, direction: 'down' })}
                     >
                       ↓
@@ -266,10 +388,14 @@ export function ControllerApp() {
           {selected && show ? (
             <CueInspector
               cue={selected}
+              cues={show.cues}
               outputs={show.outputs}
               isStandby={selected.id === live?.standbyCueId}
+              locked={!!show.locked}
+              warnings={cueWarnings(selected, show.outputs, live?.midiPorts ?? [])}
               uploadingId={uploadingId}
               onRename={(name) => send({ type: 'updateCue', cueId: selected.id, name })}
+              onUpdate={(patch) => send({ type: 'updateCue', cueId: selected.id, ...patch })}
               onStandby={() => send({ type: 'setStandby', cueId: selected.id })}
               onDelete={() => send({ type: 'deleteCue', cueId: selected.id })}
               onAdd={(outputId, kind) => send({ type: 'addAction', cueId: selected.id, outputId, kind })}
@@ -289,13 +415,15 @@ export function ControllerApp() {
           </div>
           <div className="output-scroll">
             {show?.outputs.map((output) => {
+              const kind = outputKindOf(output)
               const presence = live?.outputs.find((item) => item.outputId === output.id)
-              const pill = presence ? presenceLabel(presence) : { text: 'Offline', tone: 'offline' }
+              const pill = kind === 'screen' ? (presence ? presenceLabel(presence) : { text: 'Offline', tone: 'offline' }) : devicePill(kind, presence)
               const localUrl = `${location.origin}/out/${encodeURIComponent(output.id)}`
               const shareHost = location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? hosts[0] : ''
               const shareUrl = shareHost
                 ? `${location.protocol}//${shareHost}${location.port ? `:${location.port}` : ''}/out/${encodeURIComponent(output.id)}`
                 : ''
+              const now = kind === 'screen' ? lookLabel(live?.looks[output.id] ?? null) : live?.sent?.[output.id] || 'Idle'
               return (
                 <article key={output.id} className="output-card">
                   <div className="output-title">
@@ -303,20 +431,79 @@ export function ControllerApp() {
                       className="output-name"
                       value={output.name}
                       ariaLabel={`${output.name} name`}
+                      disabled={!!show.locked}
                       onCommit={(name) => send({ type: 'renameOutput', outputId: output.id, name })}
                     />
                     <span className={`pill ${pill.tone}`}>{pill.text}</span>
                   </div>
-                  <p className="now">Now: {lookLabel(live?.looks[output.id] ?? null)}</p>
-                  <div className="out-links">
-                    <a href={localUrl} target="_blank" rel="noreferrer">
-                      Open
-                    </a>
-                    <button type="button" className="text-btn danger" onClick={() => send({ type: 'removeOutput', outputId: output.id })}>
-                      Remove
-                    </button>
-                  </div>
-                  <input className="lan-url" readOnly value={shareUrl && shareUrl !== localUrl ? shareUrl : localUrl} onFocus={(event) => event.target.select()} aria-label={`${output.name} address`} />
+                  {kind !== 'screen' && <p className="kind-tag">{kind === 'osc' ? 'OSC' : 'MIDI'}</p>}
+                  <p className="now">Now: {now}</p>
+                  {kind === 'osc' && (
+                    <>
+                      <label className="field">
+                        <span>Host</span>
+                        <HostField
+                          value={output.host ?? '127.0.0.1'}
+                          disabled={!!show.locked}
+                          onCommit={(host) => send({ type: 'updateOutput', outputId: output.id, host })}
+                          onError={setError}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Port</span>
+                        <IntField
+                          value={output.port ?? 8000}
+                          min={1}
+                          max={65535}
+                          ariaLabel={`${output.name} port`}
+                          disabled={!!show.locked}
+                          onCommit={(port) => send({ type: 'updateOutput', outputId: output.id, port })}
+                        />
+                      </label>
+                    </>
+                  )}
+                  {kind === 'midi' && (
+                    <label className="field">
+                      <span>Port on this server</span>
+                      <select
+                        aria-label={`${output.name} MIDI port`}
+                        value={output.midiPort ?? ''}
+                        disabled={!!show.locked}
+                        onChange={(event) => send({ type: 'updateOutput', outputId: output.id, midiPort: event.target.value })}
+                      >
+                        <option value="">Select a port</option>
+                        {output.midiPort && !(live?.midiPorts ?? []).includes(output.midiPort) && (
+                          <option value={output.midiPort}>{output.midiPort} (missing)</option>
+                        )}
+                        {(live?.midiPorts ?? []).map((port) => (
+                          <option key={port} value={port}>
+                            {port}
+                          </option>
+                        ))}
+                      </select>
+                      {(live?.midiPorts.length ?? 0) === 0 && <span className="hint">No MIDI ports found on the show server.</span>}
+                    </label>
+                  )}
+                  {kind === 'screen' && (
+                    <>
+                      <div className="out-links">
+                        <a href={localUrl} target="_blank" rel="noreferrer">
+                          Open
+                        </a>
+                        <button type="button" className="text-btn danger" disabled={!!show.locked} onClick={() => send({ type: 'removeOutput', outputId: output.id })}>
+                          Remove
+                        </button>
+                      </div>
+                      <input className="lan-url" readOnly value={shareUrl && shareUrl !== localUrl ? shareUrl : localUrl} onFocus={(event) => event.target.select()} aria-label={`${output.name} address`} />
+                    </>
+                  )}
+                  {kind !== 'screen' && (
+                    <div className="out-links">
+                      <button type="button" className="text-btn danger" disabled={!!show.locked} onClick={() => send({ type: 'removeOutput', outputId: output.id })}>
+                        Remove
+                      </button>
+                    </div>
+                  )}
                 </article>
               )
             })}
@@ -326,7 +513,7 @@ export function ControllerApp() {
                 event.preventDefault()
                 const name = outputDraft.trim()
                 if (!name) return
-                send({ type: 'addOutput', name })
+                send({ type: 'addOutput', name, kind: outputKind })
                 setOutputDraft('')
               }}
             >
@@ -335,8 +522,16 @@ export function ControllerApp() {
                 onChange={(event) => setOutputDraft(event.target.value)}
                 placeholder="New output name"
                 aria-label="New output name"
+                disabled={!!show?.locked}
               />
-              <button type="submit">Add</button>
+              <select aria-label="New output kind" value={outputKind} disabled={!!show?.locked} onChange={(event) => setOutputKind(event.target.value as OutputKind)}>
+                <option value="screen">Screen</option>
+                <option value="osc">OSC</option>
+                <option value="midi">MIDI</option>
+              </select>
+              <button type="submit" disabled={!!show?.locked}>
+                Add
+              </button>
             </form>
           </div>
         </aside>
@@ -351,8 +546,13 @@ export function ControllerApp() {
             Standby: <strong>{standby?.name ?? 'none'}</strong>
           </p>
           {loadingNames.length > 0 && <p className="warn-line">Loading: {loadingNames.join(', ')}</p>}
+          {setupNames.length > 0 && <p className="warn-line">Not ready: {setupNames.join(', ')}</p>}
           {offlineNames.length > 0 && <p className="muted-line">Offline: {offlineNames.join(', ')}</p>}
-          <p className="muted-line">Space fires the standby cue · rev {live?.revision ?? 0}</p>
+          {standby && show && cueWarnings(standby, show.outputs, live?.midiPorts ?? []).length > 0 && (
+            <p className="warn-line">{cueWarnings(standby, show.outputs, live?.midiPorts ?? []).join(' · ')}</p>
+          )}
+          {fadingUntil !== null && fadingUntil > now + skew && <p className="warn-line">Fading out</p>}
+          <p className="muted-line">Space fires · Esc fades, Esc again cuts · rev {live?.revision ?? 0}</p>
         </div>
         <button type="button" className="panic" disabled={status !== 'open'} onClick={() => send({ type: 'panic' })}>
           Panic
@@ -364,10 +564,14 @@ export function ControllerApp() {
 
 function CueInspector({
   cue,
+  cues,
   outputs,
   isStandby,
+  locked,
+  warnings,
   uploadingId,
   onRename,
+  onUpdate,
   onStandby,
   onDelete,
   onAdd,
@@ -377,24 +581,57 @@ function CueInspector({
   onError,
 }: {
   cue: Cue
+  cues: Cue[]
   outputs: ShowFile['outputs']
   isStandby: boolean
+  locked: boolean
+  warnings: string[]
   uploadingId: string | null
   onRename: (name: string) => void
+  onUpdate: (patch: {
+    continue?: CueContinue
+    autoAfterMs?: number
+    loopToCueId?: string | null
+    note?: string
+    preWaitMs?: number
+    followActionId?: string | null
+  }) => void
   onStandby: () => void
   onDelete: () => void
   onAdd: (outputId: string, kind: MediaKind) => void
-  onPatch: (actionId: string, patch: { outputId?: string; kind?: MediaKind; src?: string | null; fileName?: string | null; loop?: boolean; volume?: number }) => void
+  onPatch: (actionId: string, patch: ActionPatch) => void
   onRemove: (actionId: string) => void
   onUpload: (actionId: string, file: File) => void
   onError: (message: string) => void
 }) {
   const [draftOutput, setDraftOutput] = useState(outputs[0]?.id ?? '')
   const [draftKind, setDraftKind] = useState<MediaKind>('image')
+  const mode = followMode(cue)
+  const draftOutputDef = outputs.find((output) => output.id === draftOutput)
+  const kindChoices = mediaKindsFor(outputKindOf(draftOutputDef ?? { kind: 'screen' }))
+  const activeKind = kindChoices.includes(draftKind) ? draftKind : kindChoices[0]
 
   useEffect(() => {
     if (!outputs.some((output) => output.id === draftOutput)) setDraftOutput(outputs[0]?.id ?? '')
   }, [outputs, draftOutput])
+
+  function setMode(next: 'wait' | 'auto' | 'follow' | 'loop') {
+    if (next === 'wait') {
+      onUpdate({ continue: 'manual' })
+      return
+    }
+    if (next === 'follow') {
+      onUpdate({ continue: 'follow', loopToCueId: null })
+      return
+    }
+    const autoAfterMs = cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS
+    if (next === 'auto') {
+      onUpdate({ continue: 'auto', autoAfterMs, loopToCueId: null })
+      return
+    }
+    const known = cue.loopToCueId && cues.some((item) => item.id === cue.loopToCueId)
+    onUpdate({ continue: 'auto', autoAfterMs, loopToCueId: known ? cue.loopToCueId : cue.id })
+  }
 
   return (
     <div className="inspector-body">
@@ -404,39 +641,132 @@ function CueInspector({
           <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
             Set standby
           </button>
-          <button type="button" className="text-btn danger" onClick={onDelete}>
+          <button type="button" className="text-btn danger" disabled={locked} onClick={onDelete}>
             Delete cue
           </button>
         </div>
       </div>
-      <div className="inspector-scroll">
+      <fieldset className="inspector-scroll plain-set" disabled={locked}>
+        {warnings.length > 0 && (
+          <div className="warn-list">
+            {warnings.map((warning) => (
+              <p key={warning} className="warn-line">
+                {warning}
+              </p>
+            ))}
+          </div>
+        )}
         <label className="field">
           <span>Name</span>
           <TextCommit value={cue.name} ariaLabel="Cue name" onCommit={onRename} />
         </label>
+        <label className="field">
+          <span>Note</span>
+          <NoteField value={cue.note ?? ''} onCommit={(note) => onUpdate({ note })} />
+        </label>
+        <label className="field">
+          <span>Pre-wait</span>
+          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
+        </label>
+        <label className="field">
+          <span>After this cue</span>
+          <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
+            <option value="wait">Wait for GO</option>
+            <option value="auto">Auto next</option>
+            <option value="follow">When media ends</option>
+            <option value="loop">Loop to cue</option>
+          </select>
+        </label>
+        {(mode === 'auto' || mode === 'loop') && (
+          <label className="field">
+            <span>After</span>
+            <SecondsField ms={cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS} onCommit={(autoAfterMs) => onUpdate({ autoAfterMs })} />
+          </label>
+        )}
+        {mode === 'loop' && (
+          <label className="field">
+            <span>Loop to</span>
+            <select
+              aria-label="Loop to cue"
+              value={cues.some((item) => item.id === cue.loopToCueId) ? cue.loopToCueId : cue.id}
+              onChange={(event) => onUpdate({ loopToCueId: event.target.value })}
+            >
+              {cues.map((item, index) => (
+                <option key={item.id} value={item.id}>
+                  {index + 1} {item.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {mode === 'follow' && (
+          <>
+            <label className="field">
+              <span>Follow</span>
+              <select
+                aria-label="Follow action"
+                value={cue.actions.some((action) => action.id === cue.followActionId) ? cue.followActionId : ''}
+                onChange={(event) => onUpdate({ followActionId: event.target.value || null })}
+              >
+                <option value="">First audio or video</option>
+                {cue.actions
+                  .filter((action) => action.kind === 'audio' || action.kind === 'video')
+                  .map((action) => (
+                    <option key={action.id} value={action.id}>
+                      {actionSummary(action)}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Then</span>
+              <select
+                aria-label="Cue after the media ends"
+                value={cue.loopToCueId ?? ''}
+                onChange={(event) => onUpdate({ loopToCueId: event.target.value || null })}
+              >
+                <option value="">Next cue</option>
+                {cues.map((item, index) => (
+                  <option key={item.id} value={item.id}>
+                    {index + 1} {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        )}
         <div className="actions">
           {cue.actions.map((action) => (
             <article key={action.id} className="action">
               <label className="field">
                 <span>Output</span>
                 <select value={action.outputId} onChange={(event) => onPatch(action.id, { outputId: event.target.value })}>
-                  {outputs.map((output) => (
-                    <option key={output.id} value={output.id}>
-                      {output.name}
-                    </option>
-                  ))}
+                  {outputs.map((output) => {
+                    const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
+                    return (
+                      <option key={output.id} value={output.id}>
+                        {tag ? `${output.name} · ${tag}` : output.name}
+                      </option>
+                    )
+                  })}
                 </select>
               </label>
-              <label className="field">
-                <span>Media</span>
-                <select value={action.kind} onChange={(event) => onPatch(action.id, { kind: event.target.value as MediaKind })}>
-                  <option value="image">Image</option>
-                  <option value="video">Video</option>
-                  <option value="audio">Audio</option>
-                  <option value="webpage">Web page</option>
-                  <option value="blackout">Blackout</option>
-                </select>
-              </label>
+              {outputKindOf(outputs.find((output) => output.id === action.outputId) ?? { kind: 'screen' }) === 'screen' && (
+                <label className="field">
+                  <span>Media</span>
+                  <select value={action.kind} onChange={(event) => onPatch(action.id, { kind: event.target.value as MediaKind })}>
+                    <option value="image">Image</option>
+                    <option value="video">Video</option>
+                    <option value="audio">Audio</option>
+                    <option value="webpage">Web page</option>
+                    <option value="title">Title</option>
+                    <option value="fade">Fade</option>
+                    <option value="blackout">Blackout</option>
+                  </select>
+                </label>
+              )}
+              {action.kind === 'osc' && <OscFields action={action} onPatch={(patch) => onPatch(action.id, patch)} onError={onError} />}
+              {action.kind === 'midi' && <MidiFields action={action} onPatch={(patch) => onPatch(action.id, patch)} />}
               {action.kind === 'webpage' && (
                 <label className="field">
                   <span>Page URL</span>
@@ -474,6 +804,29 @@ function CueInspector({
                   </span>
                 </label>
               )}
+              {action.kind === 'title' && (
+                <label className="field">
+                  <span>Title</span>
+                  <TextCommit value={action.titleText ?? ''} ariaLabel="Title text" onCommit={(titleText) => onPatch(action.id, { titleText })} />
+                </label>
+              )}
+              {action.kind === 'fade' && (
+                <>
+                  <label className="field volume">
+                    <span>Level {Math.round((action.volume ?? 0) * 100)}</span>
+                    <VolumeField value={action.volume ?? 0} onCommit={(volume) => onPatch(action.id, { volume })} />
+                  </label>
+                  <label className="field">
+                    <span>Duration</span>
+                    <SecondsField
+                      ms={action.durationMs ?? DEFAULT_FADE_MS}
+                      maxMs={MAX_FADE_MS}
+                      ariaLabel="Fade duration"
+                      onCommit={(durationMs) => onPatch(action.id, { durationMs: clampFadeMs(durationMs) })}
+                    />
+                  </label>
+                </>
+              )}
               {(action.kind === 'video' || action.kind === 'audio') && (
                 <div className="media-options">
                   <label className="check">
@@ -490,6 +843,20 @@ function CueInspector({
                   </label>
                 </div>
               )}
+              {(action.kind === 'image' || action.kind === 'video' || action.kind === 'audio' || action.kind === 'webpage' || action.kind === 'title') && (
+                <FadeTimes action={action} onPatch={(patch) => onPatch(action.id, patch)} />
+              )}
+              {action.kind === 'blackout' && (
+                <label className="field">
+                  <span>Fade out</span>
+                  <SecondsField
+                    ms={action.fadeOutMs ?? 0}
+                    maxMs={MAX_FADE_MS}
+                    ariaLabel="Fade out"
+                    onCommit={(fadeOutMs) => onPatch(action.id, { fadeOutMs: clampFadeMs(fadeOutMs) })}
+                  />
+                </label>
+              )}
               <button type="button" className="text-btn danger" onClick={() => onRemove(action.id)}>
                 Remove action
               </button>
@@ -502,29 +869,133 @@ function CueInspector({
           onSubmit={(event) => {
             event.preventDefault()
             if (!draftOutput) return
-            onAdd(draftOutput, draftKind)
+            onAdd(draftOutput, activeKind)
           }}
         >
           <select value={draftOutput} onChange={(event) => setDraftOutput(event.target.value)} aria-label="Output for the new action">
-            {outputs.map((output) => (
-              <option key={output.id} value={output.id}>
-                {output.name}
+            {outputs.map((output) => {
+              const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
+              return (
+                <option key={output.id} value={output.id}>
+                  {tag ? `${output.name} · ${tag}` : output.name}
+                </option>
+              )
+            })}
+          </select>
+          <select value={activeKind} onChange={(event) => setDraftKind(event.target.value as MediaKind)} aria-label="Media for the new action">
+            {kindChoices.map((kind) => (
+              <option key={kind} value={kind}>
+                {KIND_LABEL[kind]}
               </option>
             ))}
-          </select>
-          <select value={draftKind} onChange={(event) => setDraftKind(event.target.value as MediaKind)} aria-label="Media for the new action">
-            <option value="image">Image</option>
-            <option value="video">Video</option>
-            <option value="audio">Audio</option>
-            <option value="webpage">Web page</option>
-            <option value="blackout">Blackout</option>
           </select>
           <button type="submit" disabled={!draftOutput}>
             Add action
           </button>
         </form>
-      </div>
+      </fieldset>
     </div>
+  )
+}
+
+function FadeTimes({ action, onPatch }: { action: CueAction; onPatch: (patch: ActionPatch) => void }) {
+  const layered = action.kind === 'audio' || action.kind === 'video'
+  return (
+    <div className="fade-times">
+      <label className="field">
+        <span>Fade in</span>
+        <SecondsField
+          ms={action.fadeInMs ?? 0}
+          maxMs={MAX_FADE_MS}
+          ariaLabel="Fade in"
+          onCommit={(fadeInMs) => onPatch({ fadeInMs: clampFadeMs(fadeInMs) })}
+        />
+      </label>
+      <label className="field">
+        <span>Fade out</span>
+        <SecondsField
+          ms={action.fadeOutMs ?? 0}
+          maxMs={MAX_FADE_MS}
+          ariaLabel="Fade out"
+          onCommit={(fadeOutMs) => onPatch({ fadeOutMs: clampFadeMs(fadeOutMs) })}
+        />
+      </label>
+      {layered && (
+        <label className="check">
+          <input type="checkbox" checked={!!action.fadeOthers} onChange={(event) => onPatch({ fadeOthers: event.target.checked })} />
+          Fade and stop the others
+        </label>
+      )}
+    </div>
+  )
+}
+
+function SecondsField({
+  ms,
+  onCommit,
+  maxMs = MAX_AUTO_AFTER_MS,
+  ariaLabel = 'After',
+}: {
+  ms: number
+  onCommit: (ms: number) => void
+  maxMs?: number
+  ariaLabel?: string
+}) {
+  const seconds = ms / 1000
+  const [draft, setDraft] = useState(String(seconds))
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(String(seconds))
+  }, [seconds])
+  return (
+    <input
+      type="number"
+      min={0}
+      max={maxMs / 1000}
+      step={0.1}
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        const parsed = Number(draft)
+        if (!Number.isFinite(parsed)) {
+          setDraft(String(seconds))
+          return
+        }
+        onCommit(Math.min(maxMs, Math.max(0, Math.round(parsed * 1000))))
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      }}
+    />
+  )
+}
+
+function NoteField({ value, onCommit }: { value: string; onCommit: (value: string) => void }) {
+  const [draft, setDraft] = useState(value)
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(value)
+  }, [value])
+  return (
+    <textarea
+      className="note"
+      aria-label="Cue note"
+      rows={2}
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        if (draft !== value) onCommit(draft)
+      }}
+    />
   )
 }
 
@@ -534,12 +1005,14 @@ function TextCommit({
   className,
   ariaLabel,
   placeholder,
+  disabled,
 }: {
   value: string
   onCommit: (value: string) => void
   className?: string
   ariaLabel: string
   placeholder?: string
+  disabled?: boolean
 }) {
   const [draft, setDraft] = useState(value)
   const focused = useRef(false)
@@ -551,6 +1024,7 @@ function TextCommit({
       className={className}
       aria-label={ariaLabel}
       placeholder={placeholder}
+      disabled={disabled}
       value={draft}
       onFocus={() => {
         focused.current = true
@@ -559,6 +1033,322 @@ function TextCommit({
       onBlur={() => {
         focused.current = false
         if (draft !== value) onCommit(draft)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      }}
+    />
+  )
+}
+
+function OscFields({
+  action,
+  onPatch,
+  onError,
+}: {
+  action: CueAction
+  onPatch: (patch: ActionPatch) => void
+  onError: (message: string) => void
+}) {
+  const args = action.oscArgs ?? []
+  return (
+    <>
+      <label className="field">
+        <span>Address</span>
+        <AddressField
+          value={action.oscAddress ?? '/cue'}
+          onCommit={(oscAddress) => onPatch({ oscAddress })}
+          onError={onError}
+        />
+      </label>
+      <div className="osc-args">
+        <span className="field-label">Arguments</span>
+        {args.map((arg, index) => (
+          <OscArgRow
+            key={`${index}-${arg.type}`}
+            arg={arg}
+            onChange={(next) => onPatch({ oscArgs: args.map((item, itemIndex) => (itemIndex === index ? next : item)) })}
+            onRemove={() => onPatch({ oscArgs: args.filter((_, itemIndex) => itemIndex !== index) })}
+          />
+        ))}
+        <button
+          type="button"
+          className="text-btn"
+          disabled={args.length >= 32}
+          onClick={() => onPatch({ oscArgs: [...args, { type: 'i', value: 0 }] })}
+        >
+          Add argument
+        </button>
+      </div>
+    </>
+  )
+}
+
+function OscArgRow({ arg, onChange, onRemove }: { arg: OscArg; onChange: (arg: OscArg) => void; onRemove: () => void }) {
+  return (
+    <div className="arg-row">
+      <select
+        aria-label="Argument type"
+        value={arg.type}
+        onChange={(event) => {
+          const type = event.target.value as OscArgType
+          if (type === 'T' || type === 'F') onChange({ type })
+          else if (type === 's') onChange({ type, value: typeof arg.value === 'string' ? arg.value : '' })
+          else onChange({ type, value: typeof arg.value === 'number' ? arg.value : 0 })
+        }}
+      >
+        <option value="i">int</option>
+        <option value="f">float</option>
+        <option value="s">string</option>
+        <option value="T">true</option>
+        <option value="F">false</option>
+      </select>
+      {arg.type === 's' && (
+        <TextCommit
+          value={typeof arg.value === 'string' ? arg.value : ''}
+          ariaLabel="Argument value"
+          onCommit={(value) => onChange({ type: 's', value: value.slice(0, 200) })}
+        />
+      )}
+      {arg.type === 'i' && (
+        <IntField
+          value={typeof arg.value === 'number' ? arg.value : 0}
+          min={-2147483648}
+          max={2147483647}
+          ariaLabel="Argument value"
+          onCommit={(value) => onChange({ type: 'i', value })}
+        />
+      )}
+      {arg.type === 'f' && (
+        <FloatField value={typeof arg.value === 'number' ? arg.value : 0} onCommit={(value) => onChange({ type: 'f', value })} />
+      )}
+      <button type="button" className="text-btn" aria-label="Remove argument" onClick={onRemove}>
+        ×
+      </button>
+    </div>
+  )
+}
+
+function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: ActionPatch) => void }) {
+  const message = action.midiMessage ?? 'noteOn'
+  const data1Label = message === 'cc' ? 'Controller' : message === 'program' ? 'Program' : 'Note'
+  const data2Label = message === 'cc' ? 'Value' : 'Velocity'
+  return (
+    <>
+      <label className="field">
+        <span>Message</span>
+        <select
+          aria-label="MIDI message"
+          value={message}
+          onChange={(event) => onPatch({ midiMessage: event.target.value as MidiMessageKind })}
+        >
+          <option value="noteOn">Note on</option>
+          <option value="noteOff">Note off</option>
+          <option value="cc">Control change</option>
+          <option value="program">Program change</option>
+        </select>
+      </label>
+      <label className="field">
+        <span>Channel</span>
+        <IntField
+          value={action.midiChannel ?? 1}
+          min={1}
+          max={16}
+          ariaLabel="MIDI channel"
+          onCommit={(midiChannel) => onPatch({ midiChannel })}
+        />
+      </label>
+      <label className="field">
+        <span>{data1Label}</span>
+        <IntField
+          value={action.midiData1 ?? 60}
+          min={0}
+          max={127}
+          ariaLabel={data1Label}
+          onCommit={(midiData1) => onPatch({ midiData1 })}
+        />
+      </label>
+      {message !== 'program' && (
+        <label className="field">
+          <span>{data2Label}</span>
+          <IntField
+            value={action.midiData2 ?? 127}
+            min={0}
+            max={127}
+            ariaLabel={data2Label}
+            onCommit={(midiData2) => onPatch({ midiData2 })}
+          />
+        </label>
+      )}
+    </>
+  )
+}
+
+function IntField({
+  value,
+  min,
+  max,
+  ariaLabel,
+  onCommit,
+  disabled,
+}: {
+  value: number
+  min: number
+  max: number
+  ariaLabel: string
+  onCommit: (value: number) => void
+  disabled?: boolean
+}) {
+  const [draft, setDraft] = useState(String(value))
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(String(value))
+  }, [value])
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={1}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        const parsed = Number(draft)
+        if (!Number.isFinite(parsed)) {
+          setDraft(String(value))
+          return
+        }
+        onCommit(Math.min(max, Math.max(min, Math.round(parsed))))
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      }}
+    />
+  )
+}
+
+function FloatField({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value))
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(String(value))
+  }, [value])
+  return (
+    <input
+      type="number"
+      step="any"
+      aria-label="Argument value"
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        const parsed = Number(draft)
+        if (!Number.isFinite(parsed)) {
+          setDraft(String(value))
+          return
+        }
+        onCommit(parsed)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      }}
+    />
+  )
+}
+
+function HostField({
+  value,
+  onCommit,
+  onError,
+  disabled,
+}: {
+  value: string
+  onCommit: (host: string) => void
+  onError: (message: string) => void
+  disabled?: boolean
+}) {
+  const [draft, setDraft] = useState(value)
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(value)
+  }, [value])
+  return (
+    <input
+      aria-label="OSC host"
+      spellCheck={false}
+      disabled={disabled}
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        const next = draft.trim()
+        if (!next || next === value) {
+          setDraft(value)
+          return
+        }
+        if (!isOscHost(next)) {
+          setDraft(value)
+          onError('Use a hostname or IPv4 address')
+          return
+        }
+        onCommit(next)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      }}
+    />
+  )
+}
+
+function AddressField({
+  value,
+  onCommit,
+  onError,
+}: {
+  value: string
+  onCommit: (address: string) => void
+  onError: (message: string) => void
+}) {
+  const [draft, setDraft] = useState(value)
+  const focused = useRef(false)
+  useEffect(() => {
+    if (!focused.current) setDraft(value)
+  }, [value])
+  return (
+    <input
+      className="mono"
+      aria-label="OSC address"
+      spellCheck={false}
+      value={draft}
+      onFocus={() => {
+        focused.current = true
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        focused.current = false
+        const next = draft.trim()
+        if (!next || next === value) {
+          setDraft(value)
+          return
+        }
+        if (!isOscAddress(next)) {
+          setDraft(value)
+          onError('OSC address starts with / and has no spaces')
+          return
+        }
+        onCommit(next)
       }}
       onKeyDown={(event) => {
         if (event.key === 'Enter') event.currentTarget.blur()

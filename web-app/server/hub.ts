@@ -1,17 +1,48 @@
 import { randomUUID } from 'node:crypto'
 import {
+  DEFAULT_FADE_MS,
   GO_LEAD_MS,
+  actionSummary,
+  followMaster,
+  isOscAddress,
+  mediaKindsFor,
+  midiBytes,
+  midiPanicBytes,
+  outputKindOf,
   parseClientMessage,
   reduceLook,
   type ArmState,
   type ClientMessage,
+  type Cue,
   type CueAction,
   type LiveSnapshot,
+  type MediaKind,
+  type OscArg,
+  type OutputDef,
+  type OutputKind,
   type OutputLook,
+  type PendingAuto,
   type ServerMessage,
   type ShowFile,
 } from '../shared/protocol'
+import { MidiBus } from './midi'
+import { OscSender } from './osc'
 import type { ShowStore } from './store'
+
+const EDIT_TYPES = new Set<ClientMessage['type']>([
+  'renameShow',
+  'addOutput',
+  'updateOutput',
+  'renameOutput',
+  'removeOutput',
+  'addCue',
+  'updateCue',
+  'deleteCue',
+  'moveCue',
+  'addAction',
+  'updateAction',
+  'removeAction',
+])
 
 interface SocketLike {
   send(data: string): void
@@ -31,8 +62,39 @@ interface Conn {
 export class Hub {
   private conns: Conn[] = []
   private revision = 1
+  private autoTimer: ReturnType<typeof setTimeout> | null = null
+  private fadeTimer: ReturnType<typeof setTimeout> | null = null
+  private fadingUntil: number | null = null
+  private pendingAuto: PendingAuto | null = null
+  private readonly deviceTimers = new Set<ReturnType<typeof setTimeout>>()
+  private readonly sent = new Map<string, string>()
+  private readonly osc = new OscSender()
+  private readonly midi = new MidiBus()
+  private midiPorts: string[] = []
+  private midiWatch: ReturnType<typeof setInterval> | null = null
 
-  constructor(private readonly store: ShowStore) {}
+  constructor(private readonly store: ShowStore) {
+    this.midiPorts = this.midi.list()
+    this.syncMidiPorts()
+    this.midiWatch = setInterval(() => {
+      const next = this.midi.list()
+      if (next.length === this.midiPorts.length && next.every((name, index) => name === this.midiPorts[index])) return
+      this.midiPorts = next
+      this.syncMidiPorts()
+      this.broadcastState()
+    }, 2000)
+    this.midiWatch.unref()
+  }
+
+  dispose(): void {
+    this.clearAuto()
+    this.clearFade()
+    this.clearDeviceTimers()
+    if (this.midiWatch) clearInterval(this.midiWatch)
+    this.midiWatch = null
+    this.osc.close()
+    this.midi.closeAll()
+  }
 
   add(ws: SocketLike): Conn {
     const conn: Conn = {
@@ -64,6 +126,10 @@ export class Hub {
       this.reject(conn, 'Say hello first')
       return
     }
+    if (this.data.locked && EDIT_TYPES.has(msg.type)) {
+      this.reject(conn, 'Show is locked')
+      return
+    }
     switch (msg.type) {
       case 'hello':
         this.hello(conn, msg)
@@ -92,6 +158,15 @@ export class Hub {
       case 'panic':
         this.panic()
         return
+      case 'fadeStop':
+        this.fadeStop()
+        return
+      case 'ended':
+        this.ended(conn, msg)
+        return
+      case 'setLocked':
+        this.setLocked(msg.locked)
+        return
       case 'setStandby':
         this.setStandby(msg.cueId)
         return
@@ -102,8 +177,10 @@ export class Hub {
         return
       case 'addOutput':
         if (!msg.name) return this.reject(conn, 'Name is required')
-        this.data.outputs.push({ id: randomUUID(), name: msg.name })
-        this.commit()
+        this.addOutput(msg.name, msg.kind)
+        return
+      case 'updateOutput':
+        this.updateOutput(msg)
         return
       case 'renameOutput': {
         if (!msg.name) return this.reject(conn, 'Name is required')
@@ -119,14 +196,9 @@ export class Hub {
       case 'addCue':
         this.addCue()
         return
-      case 'updateCue': {
-        if (!msg.name) return this.reject(conn, 'Name is required')
-        const cue = this.cue(msg.cueId)
-        if (!cue) return
-        cue.name = msg.name
-        this.commit()
+      case 'updateCue':
+        this.updateCue(conn, msg)
         return
-      }
       case 'deleteCue':
         this.deleteCue(msg.cueId)
         return
@@ -167,32 +239,71 @@ export class Hub {
     this.broadcastState()
   }
 
-  private go(cueId: string): void {
-    if (this.data.standbyCueId !== cueId) return
+  private go(cueId: string, scheduledGoAt?: number): void {
+    if (this.data.standbyCueId !== cueId) {
+      if (scheduledGoAt !== undefined && this.pendingAuto?.cueId === cueId) {
+        this.clearAuto()
+        this.broadcastState()
+      }
+      return
+    }
     const index = this.data.cues.findIndex((cue) => cue.id === cueId)
     if (index < 0) return
+    // A GO while a follow is already waiting fires that cue and stops the chain.
+    const interrupted = scheduledGoAt === undefined && this.pendingAuto !== null
+    this.clearAuto()
+    this.clearFade()
     const cue = this.data.cues[index]
-    const goAt = Date.now() + GO_LEAD_MS
+    const goAt = scheduledGoAt ?? Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
     const groups = new Map<string, CueAction[]>()
     for (const action of cue.actions) {
-      if (!this.data.outputs.some((output) => output.id === action.outputId)) continue
+      const output = this.data.outputs.find((item) => item.id === action.outputId)
+      if (!output || !mediaKindsFor(outputKindOf(output)).includes(action.kind)) continue
       const list = groups.get(action.outputId) ?? []
       list.push(action)
       groups.set(action.outputId, list)
     }
+    const fired: string[] = []
     for (const [outputId, actions] of groups) {
+      const output = this.data.outputs.find((item) => item.id === outputId)
+      if (!output) continue
+      fired.push(output.name)
+      const kind = outputKindOf(output)
+      if (kind === 'osc') {
+        this.fireOsc(output, actions, goAt)
+        continue
+      }
+      if (kind === 'midi') {
+        this.fireMidi(output, actions, goAt)
+        continue
+      }
       const next = reduceLook(this.data.looks[outputId] ?? null, cue.id, goAt, actions)
       if (next) this.data.looks[outputId] = next
       else delete this.data.looks[outputId]
       this.sendOutput(outputId, { type: 'fire', cueId: cue.id, goAt, actions })
     }
-    this.data.standbyCueId = this.data.cues[index + 1]?.id ?? null
-    console.log(`GO "${cue.name}" -> ${[...groups.keys()].join(', ') || 'no outputs'} @ ${goAt}`)
+    const successorId = this.successorId(cue, index)
+    this.data.standbyCueId = successorId
+    if (!interrupted && successorId !== null && cue.continue === 'auto') {
+      const nextPreWait = this.cue(successorId)?.preWaitMs ?? 0
+      this.scheduleAuto(successorId, goAt + (cue.autoAfterMs ?? 0) + nextPreWait)
+    } else if (!interrupted && successorId !== null && cue.continue === 'follow') {
+      this.armFollow(cue, successorId)
+    }
+    console.log(`GO "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
     this.commit({ arm: true })
   }
 
   private panic(): void {
+    this.clearAuto()
+    this.clearFade()
+    this.clearDeviceTimers()
     this.data.looks = {}
+    this.sent.clear()
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
+      for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
+    }
     console.log('PANIC')
     for (const conn of this.conns) {
       if (conn.role === 'output') this.send(conn, { type: 'panic' })
@@ -200,9 +311,75 @@ export class Hub {
     this.commit({ arm: true })
   }
 
+  private fadeStop(): void {
+    if (this.fadingUntil !== null && this.fadingUntil > Date.now()) {
+      this.panic()
+      return
+    }
+    const ms = this.fadeDuration()
+    if (ms <= 0) {
+      this.panic()
+      return
+    }
+    this.clearAuto()
+    this.clearDeviceTimers()
+    const doneAt = Date.now() + ms
+    this.fadingUntil = doneAt
+    console.log(`FADE ${ms}ms`)
+    for (const conn of this.conns) {
+      if (conn.role === 'output') this.send(conn, { type: 'fadeOut', doneAt })
+    }
+    this.fadeTimer = setTimeout(() => {
+      this.fadeTimer = null
+      this.finishFade()
+    }, ms)
+    this.revision += 1
+    this.broadcastState()
+  }
+
+  private finishFade(): void {
+    if (this.fadingUntil === null) return
+    this.fadingUntil = null
+    this.data.looks = {}
+    console.log('FADE done')
+    for (const conn of this.conns) {
+      if (conn.role === 'output') this.send(conn, { type: 'panic' })
+    }
+    this.commit({ arm: true })
+  }
+
+  private fadeDuration(): number {
+    let max = 0
+    let any = false
+    for (const look of Object.values(this.data.looks)) {
+      if (!look) continue
+      any = true
+      max = Math.max(max, look.visual?.fadeOutMs ?? 0, look.audio?.fadeOutMs ?? 0)
+    }
+    return any ? max || DEFAULT_FADE_MS : 0
+  }
+
+  private ended(conn: Conn, msg: Extract<ClientMessage, { type: 'ended' }>): void {
+    if (conn.role !== 'output' || !conn.outputId) return
+    const pending = this.pendingAuto
+    if (!pending?.followCueId || pending.followCueId !== msg.cueId || pending.followActionId !== msg.actionId) return
+    const action = this.cue(pending.followCueId)?.actions.find((item) => item.id === msg.actionId)
+    if (!action || action.outputId !== conn.outputId) return
+    const nextPreWait = this.cue(pending.cueId)?.preWaitMs ?? 0
+    this.go(pending.cueId, Date.now() + GO_LEAD_MS + nextPreWait)
+  }
+
+  private setLocked(locked: boolean): void {
+    if (!!this.data.locked === locked) return
+    this.data.locked = locked
+    console.log(locked ? 'SHOW locked' : 'SHOW unlocked')
+    this.commit()
+  }
+
   private setStandby(cueId: string): void {
     if (!this.data.cues.some((cue) => cue.id === cueId)) return
     if (this.data.standbyCueId === cueId) return
+    this.clearAuto()
     this.data.standbyCueId = cueId
     this.commit({ arm: true })
   }
@@ -218,11 +395,44 @@ export class Hub {
   private deleteCue(cueId: string): void {
     const index = this.data.cues.findIndex((cue) => cue.id === cueId)
     if (index < 0) return
+    const cancelFollow = this.data.standbyCueId === cueId || this.pendingAuto?.cueId === cueId
     this.data.cues.splice(index, 1)
+    for (const cue of this.data.cues) {
+      if (cue.loopToCueId === cueId) delete cue.loopToCueId
+    }
     if (this.data.standbyCueId === cueId) {
       this.data.standbyCueId = this.data.cues[index]?.id ?? this.data.cues[index - 1]?.id ?? null
     }
+    if (cancelFollow) this.clearAuto()
     this.commit({ arm: true })
+  }
+
+  private updateCue(conn: Conn, msg: Extract<ClientMessage, { type: 'updateCue' }>): void {
+    const cue = this.cue(msg.cueId)
+    if (!cue) return
+    if (msg.name !== undefined) {
+      if (!msg.name) {
+        this.reject(conn, 'Name is required')
+        return
+      }
+      cue.name = msg.name
+    }
+    if (msg.continue) cue.continue = msg.continue
+    if (typeof msg.autoAfterMs === 'number') cue.autoAfterMs = msg.autoAfterMs
+    if (typeof msg.preWaitMs === 'number') cue.preWaitMs = msg.preWaitMs
+    if (msg.note !== undefined) {
+      if (msg.note) cue.note = msg.note
+      else delete cue.note
+    }
+    if (msg.followActionId === null) delete cue.followActionId
+    else if (typeof msg.followActionId === 'string' && cue.actions.some((action) => action.id === msg.followActionId)) {
+      cue.followActionId = msg.followActionId
+    }
+    if (msg.loopToCueId === null) delete cue.loopToCueId
+    else if (typeof msg.loopToCueId === 'string' && this.data.cues.some((item) => item.id === msg.loopToCueId)) {
+      cue.loopToCueId = msg.loopToCueId
+    }
+    this.commit()
   }
 
   private moveCue(cueId: string, direction: 'up' | 'down'): void {
@@ -234,14 +444,49 @@ export class Hub {
     this.commit()
   }
 
+  private addOutput(name: string, kind: OutputKind): void {
+    const output: OutputDef = { id: randomUUID(), name, kind }
+    if (kind === 'osc') {
+      output.host = '127.0.0.1'
+      output.port = 8000
+    }
+    this.data.outputs.push(output)
+    this.commit()
+  }
+
+  private updateOutput(msg: Extract<ClientMessage, { type: 'updateOutput' }>): void {
+    const output = this.data.outputs.find((item) => item.id === msg.outputId)
+    if (!output) return
+    const kind = outputKindOf(output)
+    let changed = false
+    if (kind === 'osc') {
+      if (msg.host !== undefined && msg.host !== output.host) {
+        output.host = msg.host
+        changed = true
+      }
+      if (msg.port !== undefined && msg.port !== output.port) {
+        output.port = msg.port
+        changed = true
+      }
+    }
+    if (kind === 'midi' && msg.midiPort !== undefined) {
+      if (msg.midiPort && output.midiPort !== msg.midiPort) {
+        output.midiPort = msg.midiPort
+        changed = true
+      } else if (!msg.midiPort && output.midiPort) {
+        delete output.midiPort
+        changed = true
+      }
+    }
+    if (changed) this.commit({ arm: true })
+  }
+
   private addAction(cueId: string, outputId: string, kind: CueAction['kind']): void {
     const cue = this.cue(cueId)
-    if (!cue || !this.data.outputs.some((output) => output.id === outputId)) return
+    const output = this.data.outputs.find((item) => item.id === outputId)
+    if (!cue || !output || !mediaKindsFor(outputKindOf(output)).includes(kind)) return
     const action: CueAction = { id: randomUUID(), outputId, kind }
-    if (kind === 'video' || kind === 'audio') {
-      action.loop = false
-      action.volume = 1
-    }
+    this.applyKindDefaults(action)
     cue.actions.push(action)
     this.commit({ arm: true })
   }
@@ -250,32 +495,51 @@ export class Hub {
     const cue = this.cue(cueId)
     const action = cue?.actions.find((item) => item.id === actionId)
     if (!cue || !action) return
-    if (patch.kind && patch.kind !== action.kind) {
-      action.kind = patch.kind
-      delete action.src
-      delete action.fileName
-      if (action.kind === 'video' || action.kind === 'audio') {
-        action.loop = false
-        action.volume = 1
-      } else {
-        delete action.loop
-        delete action.volume
+    if (patch.outputId) {
+      const output = this.data.outputs.find((item) => item.id === patch.outputId)
+      if (output) {
+        action.outputId = output.id
+        if (!mediaKindsFor(outputKindOf(output)).includes(action.kind)) this.applyKindDefaults(action, mediaKindsFor(outputKindOf(output))[0])
       }
     }
-    if (patch.outputId && this.data.outputs.some((output) => output.id === patch.outputId)) {
-      action.outputId = patch.outputId
+    const output = this.data.outputs.find((item) => item.id === action.outputId)
+    if (patch.kind && patch.kind !== action.kind && output && mediaKindsFor(outputKindOf(output)).includes(patch.kind)) {
+      this.applyKindDefaults(action, patch.kind)
     }
-    if ('src' in patch) {
-      if (patch.src) action.src = patch.src
-      else delete action.src
-    }
-    if ('fileName' in patch) {
-      if (patch.fileName) action.fileName = patch.fileName
-      else delete action.fileName
+    if (action.kind === 'image' || action.kind === 'video' || action.kind === 'audio' || action.kind === 'webpage') {
+      if ('src' in patch) {
+        if (patch.src) action.src = patch.src
+        else delete action.src
+      }
+      if ('fileName' in patch) {
+        if (patch.fileName) action.fileName = patch.fileName
+        else delete action.fileName
+      }
     }
     if (action.kind === 'video' || action.kind === 'audio') {
       if (typeof patch.loop === 'boolean') action.loop = patch.loop
       if (typeof patch.volume === 'number') action.volume = patch.volume
+    }
+    if (action.kind === 'fade') {
+      if (typeof patch.volume === 'number') action.volume = patch.volume
+      if (typeof patch.durationMs === 'number') action.durationMs = patch.durationMs
+    }
+    if (action.kind === 'title' && typeof patch.titleText === 'string') action.titleText = patch.titleText
+    if (action.kind === 'image' || action.kind === 'video' || action.kind === 'audio' || action.kind === 'webpage' || action.kind === 'title' || action.kind === 'blackout') {
+      if (typeof patch.fadeInMs === 'number') action.fadeInMs = patch.fadeInMs
+      if (typeof patch.fadeOutMs === 'number') action.fadeOutMs = patch.fadeOutMs
+      if (patch.fadeOthers === true) action.fadeOthers = true
+      else if (patch.fadeOthers === false) delete action.fadeOthers
+    }
+    if (action.kind === 'osc') {
+      if (patch.oscAddress && isOscAddress(patch.oscAddress)) action.oscAddress = patch.oscAddress
+      if (Array.isArray(patch.oscArgs)) action.oscArgs = patch.oscArgs
+    }
+    if (action.kind === 'midi') {
+      if (patch.midiMessage) action.midiMessage = patch.midiMessage
+      if (typeof patch.midiChannel === 'number') action.midiChannel = patch.midiChannel
+      if (typeof patch.midiData1 === 'number') action.midiData1 = patch.midiData1
+      if (typeof patch.midiData2 === 'number') action.midiData2 = patch.midiData2
     }
     this.commit({ arm: true })
   }
@@ -286,6 +550,7 @@ export class Hub {
     const before = cue.actions.length
     cue.actions = cue.actions.filter((action) => action.id !== actionId)
     if (cue.actions.length === before) return
+    if (cue.followActionId && !cue.actions.some((action) => action.id === cue.followActionId)) delete cue.followActionId
     this.commit({ arm: true })
   }
 
@@ -293,12 +558,142 @@ export class Hub {
     if (!this.data.outputs.some((output) => output.id === outputId)) return
     this.data.outputs = this.data.outputs.filter((output) => output.id !== outputId)
     delete this.data.looks[outputId]
+    this.sent.delete(outputId)
     for (const cue of this.data.cues) cue.actions = cue.actions.filter((action) => action.outputId !== outputId)
     this.commit({ arm: true })
   }
 
+  private applyKindDefaults(action: CueAction, kind: MediaKind = action.kind): void {
+    action.kind = kind
+    delete action.src
+    delete action.fileName
+    delete action.loop
+    delete action.volume
+    delete action.oscAddress
+    delete action.oscArgs
+    delete action.midiMessage
+    delete action.midiChannel
+    delete action.midiData1
+    delete action.midiData2
+    delete action.fadeInMs
+    delete action.fadeOutMs
+    delete action.fadeOthers
+    delete action.durationMs
+    delete action.titleText
+    if (kind === 'video' || kind === 'audio') {
+      action.loop = false
+      action.volume = 1
+    }
+    if (kind === 'fade') {
+      action.volume = 0
+      action.durationMs = DEFAULT_FADE_MS
+    }
+    if (kind === 'title') action.titleText = 'Title'
+    if (kind === 'osc') {
+      action.oscAddress = '/cue'
+      action.oscArgs = [{ type: 'i', value: 1 }]
+    }
+    if (kind === 'midi') {
+      action.midiMessage = 'noteOn'
+      action.midiChannel = 1
+      action.midiData1 = 60
+      action.midiData2 = 127
+    }
+  }
+
+  private fireOsc(output: OutputDef, actions: CueAction[], goAt: number): void {
+    this.sent.set(output.id, actions.map(actionSummary).join(' · '))
+    const host = output.host
+    const port = output.port
+    if (!host || !port) return
+    const jobs = actions.flatMap((action) => {
+      if (action.kind !== 'osc' || !action.oscAddress || !isOscAddress(action.oscAddress)) return []
+      const args: OscArg[] = (action.oscArgs ?? []).map((arg) => ({ ...arg }))
+      return [{ address: action.oscAddress, args }]
+    })
+    this.atGo(goAt, () => {
+      for (const job of jobs) this.osc.send(host, port, job.address, job.args)
+    })
+  }
+
+  private fireMidi(output: OutputDef, actions: CueAction[], goAt: number): void {
+    this.sent.set(output.id, actions.map(actionSummary).join(' · '))
+    const portName = output.midiPort
+    if (!portName) return
+    const messages = actions.flatMap((action) => {
+      const bytes = midiBytes(action)
+      return bytes ? [bytes] : []
+    })
+    this.atGo(goAt, () => {
+      for (const message of messages) this.midi.send(portName, message)
+    })
+  }
+
+  private atGo(goAt: number, run: () => void): void {
+    const delay = goAt - Date.now()
+    if (delay <= 0) {
+      run()
+      return
+    }
+    const timer = setTimeout(() => {
+      this.deviceTimers.delete(timer)
+      run()
+    }, delay)
+    this.deviceTimers.add(timer)
+  }
+
+  private clearDeviceTimers(): void {
+    for (const timer of this.deviceTimers) clearTimeout(timer)
+    this.deviceTimers.clear()
+  }
+
+  private syncMidiPorts(): void {
+    const wanted = new Set<string>()
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) wanted.add(output.midiPort)
+    }
+    this.midi.retain(wanted)
+  }
+
   private cue(cueId: string) {
     return this.data.cues.find((cue) => cue.id === cueId)
+  }
+
+  private successorId(cue: Cue, index: number): string | null {
+    if (cue.continue !== 'manual' && cue.loopToCueId) {
+      const target = this.cue(cue.loopToCueId)
+      if (target) return target.id
+    }
+    return this.data.cues[index + 1]?.id ?? null
+  }
+
+  private clearAuto(): void {
+    if (this.autoTimer) clearTimeout(this.autoTimer)
+    this.autoTimer = null
+    this.pendingAuto = null
+  }
+
+  private clearFade(): void {
+    if (this.fadeTimer) clearTimeout(this.fadeTimer)
+    this.fadeTimer = null
+    this.fadingUntil = null
+  }
+
+  private armFollow(cue: Cue, successorId: string): void {
+    this.clearAuto()
+    const master = followMaster(cue)
+    if (!master) return
+    this.pendingAuto = { cueId: successorId, goAt: 0, followCueId: cue.id, followActionId: master.id }
+  }
+
+  private scheduleAuto(cueId: string, goAt: number): void {
+    this.clearAuto()
+    this.pendingAuto = { cueId, goAt }
+    const delay = Math.max(0, goAt - GO_LEAD_MS - Date.now())
+    this.autoTimer = setTimeout(() => {
+      this.autoTimer = null
+      this.go(cueId, goAt)
+    }, delay)
   }
 
   private actionsFor(outputId: string, cueId: string | null): CueAction[] {
@@ -330,12 +725,23 @@ export class Hub {
   private commit(options: { arm?: boolean } = {}): void {
     this.revision += 1
     this.store.save()
+    this.syncMidiPorts()
     if (options.arm) this.armAll()
     this.broadcastState()
   }
 
   private armState(outputId: string): ArmState {
+    const output = this.data.outputs.find((item) => item.id === outputId)
     const actions = this.actionsFor(outputId, this.data.standbyCueId)
+    if (output && outputKindOf(output) === 'osc') {
+      if (actions.length === 0) return 'holding'
+      const ready = !!output.host && !!output.port && actions.every((action) => !!action.oscAddress && isOscAddress(action.oscAddress))
+      return ready ? 'armed' : 'loading'
+    }
+    if (output && outputKindOf(output) === 'midi') {
+      if (actions.length === 0) return 'holding'
+      return output.midiPort && this.midiPorts.includes(output.midiPort) ? 'armed' : 'loading'
+    }
     if (actions.length === 0) return 'holding'
     const conns = this.conns.filter((conn) => conn.role === 'output' && conn.outputId === outputId)
     if (conns.length === 0) return 'loading'
@@ -347,10 +753,11 @@ export class Hub {
     const looks: Record<string, OutputLook | null> = {}
     for (const output of this.data.outputs) looks[output.id] = this.data.looks[output.id] ?? null
     return {
-      show: { name: this.data.name, outputs: this.data.outputs, cues: this.data.cues },
+      show: { name: this.data.name, locked: !!this.data.locked, outputs: this.data.outputs, cues: this.data.cues },
       live: {
         revision: this.revision,
         standbyCueId: this.data.standbyCueId,
+        pendingAuto: this.pendingAuto,
         looks,
         controllers: this.conns
           .filter((conn) => conn.role === 'controller')
@@ -360,6 +767,9 @@ export class Hub {
           clients: this.conns.filter((conn) => conn.role === 'output' && conn.outputId === output.id).length,
           arm: this.armState(output.id),
         })),
+        sent: Object.fromEntries(this.data.outputs.map((output) => [output.id, this.sent.get(output.id) ?? null])),
+        midiPorts: this.midiPorts,
+        fadingUntil: this.fadingUntil,
       },
     }
   }

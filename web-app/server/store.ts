@@ -1,8 +1,19 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  clampAutoAfterMs,
+  clampFadeMs,
+  clampMidiByte,
+  clampMidiChannel,
   clipText,
   isMediaKind,
+  isMidiMessage,
+  isOscAddress,
+  isOscHost,
+  isUdpPort,
+  mediaKindsFor,
+  outputKindOf,
+  sanitizeOscArgs,
   type Cue,
   type CueAction,
   type OutputDef,
@@ -19,9 +30,9 @@ export function defaultShow(): Persisted {
   return {
     name: 'SyncLab',
     outputs: [
-      { id: 'stage-left', name: 'Stage Left' },
-      { id: 'stage-right', name: 'Stage Right' },
-      { id: 'main-audio', name: 'Main Audio' },
+      { id: 'stage-left', name: 'Stage Left', kind: 'screen' },
+      { id: 'stage-right', name: 'Stage Right', kind: 'screen' },
+      { id: 'main-audio', name: 'Main Audio', kind: 'screen' },
     ],
     cues: [
       {
@@ -76,41 +87,90 @@ function readOutput(value: unknown): OutputDef | null {
   const id = value.id.trim()
   const name = clipText(value.name, 80)
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || !name) return null
-  return { id, name }
+  const kind = value.kind === 'osc' || value.kind === 'midi' ? value.kind : 'screen'
+  if (kind === 'osc') {
+    const host = typeof value.host === 'string' && isOscHost(value.host.trim()) ? value.host.trim() : '127.0.0.1'
+    const port = typeof value.port === 'number' && isUdpPort(value.port) ? value.port : 8000
+    return { id, name, kind, host, port }
+  }
+  if (kind === 'midi') {
+    const midiPort = typeof value.midiPort === 'string' ? clipText(value.midiPort.replace(/[\r\n]/g, ''), 200) : ''
+    return midiPort ? { id, name, kind, midiPort } : { id, name, kind }
+  }
+  return { id, name, kind }
 }
 
-function readAction(value: unknown, outputIds: Set<string>): CueAction | null {
+function readAction(value: unknown, outputs: OutputDef[]): CueAction | null {
   if (!isRecord(value) || typeof value.id !== 'string' || typeof value.outputId !== 'string') return null
-  if (!isMediaKind(value.kind) || !outputIds.has(value.outputId)) return null
-  const action: CueAction = { id: value.id.trim(), outputId: value.outputId, kind: value.kind }
-  if (typeof value.src === 'string' && value.src) action.src = value.src.slice(0, 2000)
-  if (typeof value.fileName === 'string' && value.fileName) action.fileName = clipText(value.fileName, 180)
-  if (typeof value.loop === 'boolean') action.loop = value.loop
-  if (typeof value.volume === 'number' && Number.isFinite(value.volume)) {
-    action.volume = Math.min(1, Math.max(0, value.volume))
+  const output = outputs.find((item) => item.id === value.outputId)
+  if (!output || !isMediaKind(value.kind) || !mediaKindsFor(outputKindOf(output)).includes(value.kind)) return null
+  const action: CueAction = { id: value.id.trim(), outputId: output.id, kind: value.kind }
+  if (value.kind === 'image' || value.kind === 'video' || value.kind === 'audio' || value.kind === 'webpage') {
+    if (typeof value.src === 'string' && value.src) action.src = value.src.slice(0, 2000)
+    if (typeof value.fileName === 'string' && value.fileName) action.fileName = clipText(value.fileName, 180)
+  }
+  if (value.kind === 'video' || value.kind === 'audio') {
+    action.loop = value.loop === true
+    action.volume = typeof value.volume === 'number' && Number.isFinite(value.volume) ? Math.min(1, Math.max(0, value.volume)) : 1
+  }
+  if (value.kind === 'osc') {
+    action.oscAddress = typeof value.oscAddress === 'string' && isOscAddress(value.oscAddress) ? value.oscAddress : '/cue'
+    action.oscArgs = Array.isArray(value.oscArgs) ? sanitizeOscArgs(value.oscArgs) : [{ type: 'i', value: 1 }]
+  }
+  if (value.kind === 'midi') {
+    action.midiMessage = isMidiMessage(value.midiMessage) ? value.midiMessage : 'noteOn'
+    action.midiChannel = clampMidiChannel(typeof value.midiChannel === 'number' ? value.midiChannel : 1)
+    action.midiData1 = clampMidiByte(typeof value.midiData1 === 'number' ? value.midiData1 : 60, 60)
+    action.midiData2 = clampMidiByte(typeof value.midiData2 === 'number' ? value.midiData2 : 127, 127)
+  }
+  if (value.kind === 'fade') {
+    action.volume = typeof value.volume === 'number' && Number.isFinite(value.volume) ? Math.min(1, Math.max(0, value.volume)) : 0
+    action.durationMs = clampFadeMs(typeof value.durationMs === 'number' ? value.durationMs : 1000)
+  }
+  if (value.kind === 'title') {
+    action.titleText = typeof value.titleText === 'string' ? clipText(value.titleText, 200) : 'Title'
+  }
+  if (value.kind === 'image' || value.kind === 'video' || value.kind === 'audio' || value.kind === 'webpage' || value.kind === 'title' || value.kind === 'blackout') {
+    if (typeof value.fadeInMs === 'number') action.fadeInMs = clampFadeMs(value.fadeInMs)
+    if (typeof value.fadeOutMs === 'number') action.fadeOutMs = clampFadeMs(value.fadeOutMs)
+    if (value.fadeOthers === true) action.fadeOthers = true
   }
   return action
 }
 
-function readCue(value: unknown, outputIds: Set<string>): Cue | null {
+function readCue(value: unknown, outputs: OutputDef[]): Cue | null {
   if (!isRecord(value) || typeof value.id !== 'string' || typeof value.name !== 'string') return null
   const id = value.id.trim()
   const name = clipText(value.name, 80)
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || !name) return null
   const actions = Array.isArray(value.actions)
-    ? value.actions.map((action) => readAction(action, outputIds)).filter((action): action is CueAction => !!action)
+    ? value.actions.map((action) => readAction(action, outputs)).filter((action): action is CueAction => !!action)
     : []
-  return { id, name, continue: 'manual', actions }
+  const continueMode = value.continue === 'auto' ? 'auto' : value.continue === 'follow' ? 'follow' : 'manual'
+  const cue: Cue = { id, name, continue: continueMode, actions }
+  if (typeof value.autoAfterMs === 'number') cue.autoAfterMs = clampAutoAfterMs(value.autoAfterMs)
+  if (typeof value.preWaitMs === 'number') cue.preWaitMs = clampAutoAfterMs(value.preWaitMs)
+  if (typeof value.note === 'string' && value.note.trim()) cue.note = clipText(value.note, 400)
+  if (typeof value.loopToCueId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.loopToCueId.trim())) {
+    cue.loopToCueId = value.loopToCueId.trim()
+  }
+  if (typeof value.followActionId === 'string' && actions.some((action) => action.id === value.followActionId)) {
+    cue.followActionId = value.followActionId
+  }
+  return cue
 }
 
-function readLook(value: unknown, outputIds: Set<string>): OutputLook | null {
+function readLook(value: unknown, outputs: OutputDef[]): OutputLook | null {
   if (!isRecord(value) || typeof value.cueId !== 'string' || typeof value.goAt !== 'number') return null
-  const visual = value.visual === null ? null : readAction(value.visual, outputIds)
-  const audio = value.audio === null ? null : readAction(value.audio, outputIds)
+  const visual = value.visual === null ? null : readAction(value.visual, outputs)
+  const audio = value.audio === null ? null : readAction(value.audio, outputs)
   if (value.visual && !visual) return null
   if (value.audio && !audio) return null
   if (!visual && !audio) return null
-  return { cueId: value.cueId, goAt: value.goAt, visual, audio }
+  const look: OutputLook = { cueId: value.cueId, goAt: value.goAt, visual, audio }
+  if (typeof value.audioLevel === 'number' && Number.isFinite(value.audioLevel)) look.audioLevel = Math.min(1, Math.max(0, value.audioLevel))
+  if (typeof value.visualLevel === 'number' && Number.isFinite(value.visualLevel)) look.visualLevel = Math.min(1, Math.max(0, value.visualLevel))
+  return look
 }
 
 export function sanitizeShow(value: unknown): Persisted {
@@ -121,8 +181,12 @@ export function sanitizeShow(value: unknown): Persisted {
     : []
   const outputIds = new Set(outputs.map((output) => output.id))
   const cues = Array.isArray(value.cues)
-    ? value.cues.map((cue) => readCue(cue, outputIds)).filter((cue): cue is Cue => !!cue)
+    ? value.cues.map((cue) => readCue(cue, outputs)).filter((cue): cue is Cue => !!cue)
     : []
+  const cueIds = new Set(cues.map((cue) => cue.id))
+  for (const cue of cues) {
+    if (cue.loopToCueId && !cueIds.has(cue.loopToCueId)) delete cue.loopToCueId
+  }
   const name = typeof value.name === 'string' && value.name.trim() ? clipText(value.name, 80) : fallback.name
   let standbyCueId = typeof value.standbyCueId === 'string' ? value.standbyCueId : null
   if (standbyCueId && !cues.some((cue) => cue.id === standbyCueId)) standbyCueId = cues[0]?.id ?? null
@@ -130,11 +194,11 @@ export function sanitizeShow(value: unknown): Persisted {
   if (isRecord(value.looks)) {
     for (const [outputId, look] of Object.entries(value.looks)) {
       if (!outputIds.has(outputId)) continue
-      const parsed = readLook(look, outputIds)
+      const parsed = readLook(look, outputs)
       if (parsed) looks[outputId] = parsed
     }
   }
-  return { name, outputs, cues, standbyCueId, looks }
+  return { name, locked: value.locked === true, outputs, cues, standbyCueId, looks }
 }
 
 export class ShowStore {

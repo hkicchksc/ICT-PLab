@@ -140,6 +140,7 @@ export async function startServer(options: { port: number; host: string; dataDir
   return {
     port,
     async close() {
+      hub.dispose()
       for (const client of wss.clients) client.terminate()
       await new Promise<void>((resolve) => wss.close(() => resolve()))
       await new Promise<void>((resolve, reject) => {

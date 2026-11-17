@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict'
+import dgram from 'node:dgram'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
-import { parseServerMessage, reduceLook, type ClientMessage, type CueAction, type ServerMessage } from '../shared/protocol'
+import {
+  cueWarnings,
+  layerFadeMs,
+  midiBytes,
+  midiPanicBytes,
+  parseServerMessage,
+  reduceLook,
+  type ClientMessage,
+  type CueAction,
+  type ServerMessage,
+} from '../shared/protocol'
 import { startServer, type RunningServer } from '../server/index'
+import { encodeOsc } from '../server/osc'
 
 function checkLookFolding(): void {
   const image: CueAction = { id: 'i', outputId: 'stage-left', kind: 'image', src: '/media/a.png' }
@@ -25,7 +37,47 @@ function checkLookFolding(): void {
   const keptVisual = reduceLook(keptAudio, 'c3', 30, [audio])
   assert.equal(keptVisual?.visual?.kind, 'video')
   assert.equal(reduceLook(keptVisual, 'c4', 40, [blackout]), null)
+  const oscOnly = reduceLook(keptVisual, 'c5', 50, [{ id: 'o', outputId: 'stage-left', kind: 'osc', oscAddress: '/cue', oscArgs: [] }])
+  assert.equal(oscOnly?.visual?.kind, 'video')
+  assert.equal(oscOnly?.audio?.src, '/media/a.wav')
+  assert.equal(reduceLook(null, 'c6', 60, [{ id: 'o', outputId: 'x', kind: 'midi', midiMessage: 'noteOn' }]), null)
+
+  const ducked = reduceLook(keptVisual, 'c7', 70, [{ id: 'f', outputId: 'stage-left', kind: 'fade', volume: 0.25, durationMs: 1000 }])
+  assert.equal(ducked?.visual?.kind, 'video')
+  assert.equal(ducked?.audio?.src, '/media/a.wav')
+  assert.equal(ducked?.audioLevel, 0.25)
+  assert.equal(ducked?.visualLevel, 0.25)
+  const titled = reduceLook(null, 'c8', 80, [{ id: 't', outputId: 'stage-left', kind: 'title', titleText: 'Hello' }])
+  assert.equal(titled?.visual?.titleText, 'Hello')
+  assert.equal(titled?.audio, null)
+
+  const bed: CueAction = { id: 'bed', outputId: 'stage-left', kind: 'audio', src: '/media/a.wav', fadeOutMs: 400 }
+  const over: CueAction = { id: 'over', outputId: 'stage-left', kind: 'audio', src: '/media/b.wav', fadeInMs: 800, fadeOthers: true }
+  assert.deepEqual(layerFadeMs(bed, over), { outMs: 800, inMs: 800 })
+  assert.deepEqual(layerFadeMs(bed, { ...over, fadeOthers: false, fadeInMs: 200 }), { outMs: 400, inMs: 200 })
+  const missing = cueWarnings(
+    { id: 'w', name: 'Warn', continue: 'follow', actions: [{ id: 'img', outputId: 'stage-left', kind: 'image' }] },
+    [{ id: 'stage-left', name: 'Stage Left', kind: 'screen' }],
+    [],
+  )
+  assert.ok(missing.some((warning) => warning.includes('missing a file')))
+  assert.ok(missing.some((warning) => warning.includes('Follow')))
   console.log('look folding ok')
+}
+
+function checkPackets(): void {
+  assert.equal(encodeOsc('/cue', [{ type: 'i', value: 1 }]).toString('hex'), '2f637565000000002c69000000000001')
+  assert.equal(encodeOsc('/go', [{ type: 's', value: 'go' }]).toString('hex'), '2f676f002c730000676f0000')
+  assert.equal(encodeOsc('/f', [{ type: 'f', value: 1 }]).toString('hex'), '2f6600002c6600003f800000')
+  assert.equal(encodeOsc('/b', [{ type: 'T' }]).toString('hex'), '2f6200002c540000')
+  assert.deepEqual(
+    midiBytes({ id: 'm', outputId: 'x', kind: 'midi', midiMessage: 'noteOn', midiChannel: 2, midiData1: 60, midiData2: 100 }),
+    [0x91, 60, 100],
+  )
+  assert.deepEqual(midiBytes({ id: 'm', outputId: 'x', kind: 'midi', midiMessage: 'program', midiChannel: 1, midiData1: 4 }), [0xc0, 4])
+  assert.equal(midiPanicBytes().length, 32)
+  assert.deepEqual(midiPanicBytes()[0], [0xb0, 120, 0])
+  console.log('osc and midi packets ok')
 }
 
 class Peer {
@@ -104,8 +156,36 @@ function replyReady(peer: Peer, outputId: string): void {
   peer.send({ type: 'armStatus', cueId: arm.cueId, outputId, ready: true })
 }
 
+function listenUdp(): Promise<{ port: number; socket: dgram.Socket; next: () => Promise<Buffer> }> {
+  const socket = dgram.createSocket('udp4')
+  const inbox: Buffer[] = []
+  const waiters: ((buf: Buffer) => void)[] = []
+  socket.on('message', (msg) => {
+    const copy = Buffer.from(msg)
+    const waiter = waiters.shift()
+    if (waiter) waiter(copy)
+    else inbox.push(copy)
+  })
+  return new Promise((resolve) => {
+    socket.bind(0, '127.0.0.1', () => {
+      const address = socket.address()
+      resolve({
+        port: address.port,
+        socket,
+        next: () =>
+          new Promise((done) => {
+            const queued = inbox.shift()
+            if (queued) done(queued)
+            else waiters.push(done)
+          }),
+      })
+    })
+  })
+}
+
 async function main(): Promise<void> {
   checkLookFolding()
+  checkPackets()
   const dir = await mkdtemp(path.join(tmpdir(), 'synclab-'))
   let server: RunningServer | null = null
   const peers: Peer[] = []
@@ -256,6 +336,285 @@ async function main(): Promise<void> {
     if (created) ctl.send({ type: 'moveCue', cueId: created.id, direction: 'up' })
     await ctl.until('moved', () => ctl.latestState()?.show.cues.at(-2)?.id === created?.id)
     console.log('cue list edit ok')
+
+    async function addCueId(): Promise<string> {
+      const before = new Set(ctl.latestState()?.show.cues.map((cue) => cue.id))
+      ctl.send({ type: 'addCue' })
+      await ctl.until('cue added for follow', () => (ctl.latestState()?.show.cues.length ?? 0) > before.size)
+      const id = ctl.latestState()?.show.cues.find((cue) => !before.has(cue.id))?.id
+      if (!id) throw new Error('missing cue')
+      return id
+    }
+
+    function fireIds(peer: Peer): string[] {
+      return peer.since('fire').flatMap((msg) => (msg.type === 'fire' ? [msg.cueId] : []))
+    }
+
+    ctl.send({ type: 'addCue' })
+    await ctl.until('tail cue', () => (ctl.latestState()?.show.cues.length ?? 0) === 5)
+    const tailId = ctl.latestState()?.show.cues.at(-1)?.id
+    const autoCueId = ctl.latestState()?.live.standbyCueId
+    if (!tailId || !autoCueId) throw new Error('missing auto chain')
+    ctl.send({ type: 'addAction', cueId: autoCueId, outputId: 'stage-left', kind: 'blackout' })
+    await ctl.until('auto action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === autoCueId)?.actions.length ?? 0) > 0)
+    ctl.send({ type: 'updateCue', cueId: autoCueId, continue: 'auto', autoAfterMs: 400 })
+    await ctl.until('auto setting', () => ctl.latestState()?.show.cues.find((cue) => cue.id === autoCueId)?.continue === 'auto')
+    left.mark()
+    ctl.send({ type: 'go', cueId: autoCueId })
+    await ctl.until(
+      'auto follow landed',
+      () => ctl.latestState()?.live.standbyCueId === tailId && ctl.latestState()?.live.pendingAuto === null,
+    )
+    const followed = left.since('fire').filter((msg) => msg.type === 'fire')
+    assert.equal(followed.length, 2)
+    assert.equal(followed[0].type === 'fire' ? followed[0].cueId : '', autoCueId)
+    assert.equal(followed[1].type === 'fire' ? followed[1].cueId : '', 'cue-next')
+    const gap = (followed[1].type === 'fire' ? followed[1].goAt : 0) - (followed[0].type === 'fire' ? followed[0].goAt : 0)
+    assert.ok(gap >= 350 && gap < 2000, `auto gap ${gap}`)
+    console.log('auto next ok')
+
+    ctl.send({ type: 'addAction', cueId: tailId, outputId: 'stage-right', kind: 'blackout' })
+    await ctl.until('loop action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === tailId)?.actions.length ?? 0) > 0)
+    ctl.send({ type: 'updateCue', cueId: tailId, continue: 'auto', autoAfterMs: 400, loopToCueId: tailId })
+    ctl.send({ type: 'setStandby', cueId: tailId })
+    await ctl.until(
+      'loop standby',
+      () =>
+        ctl.latestState()?.live.standbyCueId === tailId &&
+        ctl.latestState()?.show.cues.find((cue) => cue.id === tailId)?.loopToCueId === tailId,
+    )
+    right.mark()
+    ctl.send({ type: 'go', cueId: tailId })
+    await right.until('loop fired twice', () => right.since('fire').length >= 2)
+    const loopFires = right.since('fire').length
+    ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
+    await ctl.until(
+      'loop cancelled',
+      () => ctl.latestState()?.live.standbyCueId === 'cue-blackout' && ctl.latestState()?.live.pendingAuto === null,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.equal(right.since('fire').length, loopFires, 'set standby stops the loop')
+    assert.ok(loopFires >= 2)
+    console.log('loop ok')
+
+    const cueA = await addCueId()
+    const cueB = await addCueId()
+    const cueC = await addCueId()
+    for (const cueId of [cueA, cueB, cueC]) {
+      ctl.send({ type: 'addAction', cueId, outputId: 'main-audio', kind: 'blackout' })
+      await ctl.until(`action ${cueId}`, () => (ctl.latestState()?.show.cues.find((cue) => cue.id === cueId)?.actions.length ?? 0) > 0)
+    }
+    ctl.send({ type: 'updateCue', cueId: cueA, continue: 'auto', autoAfterMs: 1000 })
+    ctl.send({ type: 'updateCue', cueId: cueB, continue: 'auto', autoAfterMs: 1000 })
+    await ctl.until('chain settings', () => ctl.latestState()?.show.cues.find((cue) => cue.id === cueB)?.continue === 'auto')
+    ctl.send({ type: 'setStandby', cueId: cueA })
+    await ctl.until('standby A', () => ctl.latestState()?.live.standbyCueId === cueA && ctl.latestState()?.live.pendingAuto === null)
+    audio.mark()
+    ctl.send({ type: 'go', cueId: cueA })
+    await ctl.until(
+      'waiting on B',
+      () => ctl.latestState()?.live.standbyCueId === cueB && ctl.latestState()?.live.pendingAuto?.cueId === cueB,
+    )
+    ctl.send({ type: 'go', cueId: cueB })
+    await ctl.until(
+      'interrupted at C',
+      () => ctl.latestState()?.live.standbyCueId === cueC && ctl.latestState()?.live.pendingAuto === null,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.deepEqual(fireIds(audio), [cueA, cueB])
+    assert.equal(ctl.latestState()?.live.standbyCueId, cueC)
+    console.log('interrupting GO ok')
+
+    ctl.send({ type: 'setStandby', cueId: cueA })
+    await ctl.until('standby A again', () => ctl.latestState()?.live.standbyCueId === cueA && ctl.latestState()?.live.pendingAuto === null)
+    audio.mark()
+    ctl.send({ type: 'go', cueId: cueA })
+    await ctl.until('waiting on B again', () => ctl.latestState()?.live.pendingAuto?.cueId === cueB)
+    ctl.send({ type: 'setStandby', cueId: cueC })
+    await ctl.until(
+      'moved off the follow',
+      () => ctl.latestState()?.live.standbyCueId === cueC && ctl.latestState()?.live.pendingAuto === null,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.deepEqual(fireIds(audio), [cueA])
+    console.log('set standby cancels follow ok')
+
+    const udp = await listenUdp()
+    try {
+      ctl.send({ type: 'addOutput', name: 'Lights', kind: 'osc' })
+      await ctl.until('osc output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Lights'))
+      const lights = ctl.latestState()?.show.outputs.find((output) => output.name === 'Lights')
+      if (!lights) throw new Error('missing lights')
+      ctl.send({ type: 'updateOutput', outputId: lights.id, host: '127.0.0.1', port: udp.port })
+      await ctl.until('osc destination', () => ctl.latestState()?.show.outputs.find((output) => output.id === lights.id)?.port === udp.port)
+      const oscCue = await addCueId()
+      ctl.send({ type: 'addAction', cueId: oscCue, outputId: lights.id, kind: 'image' })
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      assert.equal(ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions.length ?? 0, 0, 'screen media cannot target an OSC output')
+      ctl.send({ type: 'addAction', cueId: oscCue, outputId: lights.id, kind: 'osc' })
+      await ctl.until('osc action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions.length ?? 0) === 1)
+      const oscActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions[0]?.id
+      if (!oscActionId) throw new Error('missing osc action')
+      ctl.send({
+        type: 'updateAction',
+        cueId: oscCue,
+        actionId: oscActionId,
+        patch: { oscAddress: '/cue/go', oscArgs: [{ type: 'i', value: 3 }, { type: 's', value: 'go' }] },
+      })
+      await ctl.until('osc patched', () => ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions[0]?.oscAddress === '/cue/go')
+      ctl.mark()
+      ctl.send({ type: 'updateAction', cueId: oscCue, actionId: oscActionId, patch: { oscAddress: 'cue' } })
+      await ctl.until('bad osc address', () => ctl.since('rejected').length === 1)
+      ctl.send({ type: 'setStandby', cueId: oscCue })
+      await ctl.until(
+        'osc armed',
+        () =>
+          ctl.latestState()?.live.standbyCueId === oscCue &&
+          ctl.latestState()?.live.outputs.find((output) => output.outputId === lights.id)?.arm === 'armed',
+      )
+      left.mark()
+      let seen = 0
+      udp.socket.on('message', () => {
+        seen += 1
+      })
+      ctl.send({ type: 'go', cueId: oscCue })
+      ctl.send({ type: 'panic' })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      assert.equal(seen, 0, 'panic cancels OSC that has not reached goAt')
+      assert.equal(left.since('fire').length, 0)
+      assert.equal(ctl.latestState()?.live.sent?.[lights.id] ?? null, null)
+      ctl.send({ type: 'setStandby', cueId: oscCue })
+      await ctl.until('osc standby again', () => ctl.latestState()?.live.standbyCueId === oscCue && ctl.latestState()?.live.pendingAuto === null)
+      left.mark()
+      const expected = udp.next()
+      const started = Date.now()
+      ctl.send({ type: 'go', cueId: oscCue })
+      const packet = await expected
+      const elapsed = Date.now() - started
+      assert.ok(elapsed >= 80 && elapsed < 1000, `osc arrived in ${elapsed} ms`)
+      assert.equal(packet.toString('hex'), encodeOsc('/cue/go', [{ type: 'i', value: 3 }, { type: 's', value: 'go' }]).toString('hex'))
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(left.since('fire').length, 0, 'an OSC cue does not fire screens')
+      assert.equal(ctl.latestState()?.live.sent?.[lights.id], '/cue/go 3 "go"')
+      console.log(`osc output ok, packet at ${elapsed} ms`)
+
+      ctl.send({ type: 'addOutput', name: 'Desk', kind: 'midi' })
+      await ctl.until('midi output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Desk'))
+      const desk = ctl.latestState()?.show.outputs.find((output) => output.name === 'Desk')
+      if (!desk) throw new Error('missing desk')
+      const midiCue = await addCueId()
+      ctl.send({ type: 'addAction', cueId: midiCue, outputId: desk.id, kind: 'midi' })
+      await ctl.until('midi action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === midiCue)?.actions.length ?? 0) === 1)
+      const midiActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === midiCue)?.actions[0]?.id
+      if (!midiActionId) throw new Error('missing midi action')
+      ctl.send({ type: 'setStandby', cueId: midiCue })
+      await ctl.until(
+        'midi needs a port',
+        () => ctl.latestState()?.live.standbyCueId === midiCue && ctl.latestState()?.live.outputs.find((output) => output.outputId === desk.id)?.arm === 'loading',
+      )
+      const midiPort = ctl.latestState()?.live.midiPorts[0]
+      if (midiPort) {
+        ctl.send({
+          type: 'updateAction',
+          cueId: midiCue,
+          actionId: midiActionId,
+          patch: { midiMessage: 'program', midiChannel: 1, midiData1: 0 },
+        })
+        ctl.send({ type: 'updateOutput', outputId: desk.id, midiPort })
+        await ctl.until(
+          'midi armed',
+          () =>
+            ctl.latestState()?.show.outputs.find((output) => output.id === desk.id)?.midiPort === midiPort &&
+            ctl.latestState()?.live.outputs.find((output) => output.outputId === desk.id)?.arm === 'armed',
+        )
+        left.mark()
+        ctl.send({ type: 'go', cueId: midiCue })
+        await ctl.until('midi fired', () => (ctl.latestState()?.live.sent?.[desk.id] ?? '').startsWith('Program 0'))
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        assert.equal(left.since('fire').length, 0, 'a MIDI cue does not fire screens')
+        console.log(`midi output ok via ${midiPort}`)
+      } else {
+        console.log('midi output ok, no local ports to open')
+      }
+    } finally {
+      udp.socket.close()
+    }
+
+    const preCue = await addCueId()
+    ctl.send({ type: 'updateCue', cueId: preCue, preWaitMs: 400, note: 'House open' })
+    ctl.send({ type: 'addAction', cueId: preCue, outputId: 'stage-left', kind: 'blackout' })
+    await ctl.until('pre-wait stored', () => {
+      const cue = ctl.latestState()?.show.cues.find((item) => item.id === preCue)
+      return cue?.preWaitMs === 400 && cue.note === 'House open' && (cue.actions.length ?? 0) > 0
+    })
+    ctl.send({ type: 'setStandby', cueId: preCue })
+    await ctl.until('pre-wait standby', () => ctl.latestState()?.live.standbyCueId === preCue)
+    const sentAt = Date.now()
+    left.mark()
+    ctl.send({ type: 'go', cueId: preCue })
+    await left.until('pre-wait fire', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === preCue))
+    const preFire = left.since('fire').find((msg) => msg.type === 'fire' && msg.cueId === preCue)
+    if (preFire?.type !== 'fire') throw new Error('missing pre-wait fire')
+    const preLead = preFire.goAt - sentAt
+    assert.ok(preLead >= 500 && preLead < 1500, `pre-wait goAt was ${preLead}ms after GO`)
+    console.log('pre-wait ok')
+
+    const followCue = await addCueId()
+    const afterCue = await addCueId()
+    const tailCue = await addCueId()
+    ctl.send({ type: 'updateCue', cueId: followCue, continue: 'follow' })
+    ctl.send({ type: 'addAction', cueId: followCue, outputId: 'stage-left', kind: 'video' })
+    await ctl.until('follow action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === followCue)?.actions.length ?? 0) === 1)
+    const followActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === followCue)?.actions[0]?.id
+    if (!followActionId) throw new Error('missing follow action')
+    ctl.send({
+      type: 'updateAction',
+      cueId: followCue,
+      actionId: followActionId,
+      patch: { src: '/media/bars.svg', fileName: 'bars.svg' },
+    })
+    await ctl.until('follow file', () => !!ctl.latestState()?.show.cues.find((cue) => cue.id === followCue)?.actions[0]?.src)
+    ctl.send({ type: 'setStandby', cueId: followCue })
+    await ctl.until('follow standby', () => ctl.latestState()?.live.standbyCueId === followCue)
+    ctl.send({ type: 'go', cueId: followCue })
+    await ctl.until(
+      'follow armed',
+      () => ctl.latestState()?.live.pendingAuto?.followCueId === followCue && ctl.latestState()?.live.standbyCueId === afterCue,
+    )
+    left.send({ type: 'ended', cueId: followCue, actionId: followActionId })
+    await ctl.until('follow advanced', () => ctl.latestState()?.live.standbyCueId === tailCue && ctl.latestState()?.live.pendingAuto === null)
+    console.log('auto-follow ok')
+
+    ctl.send({ type: 'setStandby', cueId: 'cue-bars' })
+    await ctl.until('bars standby', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
+    ctl.send({ type: 'updateAction', cueId: 'cue-bars', actionId: 'act-bars-l', patch: { fadeOutMs: 400 } })
+    await ctl.until(
+      'fade out stored',
+      () => ctl.latestState()?.show.cues.find((cue) => cue.id === 'cue-bars')?.actions.find((action) => action.id === 'act-bars-l')?.fadeOutMs === 400,
+    )
+    left.mark()
+    ctl.send({ type: 'go', cueId: 'cue-bars' })
+    await left.until('bars playing', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
+    left.mark()
+    ctl.send({ type: 'fadeStop' })
+    await left.until('esc fades', () => left.since('fadeOut').length === 1)
+    ctl.send({ type: 'fadeStop' })
+    await left.until('second esc cuts', () => left.since('panic').length === 1)
+    await ctl.until('fade cleared the look', () => ctl.latestState()?.live.looks['stage-left'] === null && ctl.latestState()?.live.fadingUntil === null)
+    console.log('esc fade then cut ok')
+
+    const beforeLock = ctl.latestState()?.show.cues.length ?? 0
+    ctl.send({ type: 'setLocked', locked: true })
+    await ctl.until('show locked', () => ctl.latestState()?.show.locked === true)
+    ctl.mark()
+    ctl.send({ type: 'addCue' })
+    await ctl.until('lock rejects edits', () => ctl.since('rejected').some((msg) => msg.type === 'rejected' && msg.reason === 'Show is locked'))
+    assert.equal(ctl.latestState()?.show.cues.length, beforeLock)
+    ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
+    await ctl.until('standby while locked', () => ctl.latestState()?.live.standbyCueId === 'cue-blackout')
+    ctl.send({ type: 'setLocked', locked: false })
+    await ctl.until('show unlocked', () => ctl.latestState()?.show.locked === false)
+    console.log('edit lock ok')
     console.log('verify-sync: ok')
   } finally {
     for (const peer of peers) peer.close()

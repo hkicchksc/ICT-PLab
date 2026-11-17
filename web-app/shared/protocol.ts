@@ -1,10 +1,41 @@
 export const GO_LEAD_MS = 150
+export const MAX_AUTO_AFTER_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_AUTO_AFTER_MS = 5000
+export const MAX_FADE_MS = 60_000
+export const DEFAULT_FADE_MS = 1000
 
-export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout'
+export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout' | 'osc' | 'midi' | 'fade' | 'title'
+export type OutputKind = 'screen' | 'osc' | 'midi'
+export type CueContinue = 'manual' | 'auto' | 'follow'
+export type OscArgType = 'i' | 'f' | 's' | 'T' | 'F'
+export type MidiMessageKind = 'noteOn' | 'noteOff' | 'cc' | 'program'
+export type LayerSlot = 'visual' | 'audio'
+
+export interface OscArg {
+  type: OscArgType
+  value?: number | string
+}
+
+export function clampAutoAfterMs(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(MAX_AUTO_AFTER_MS, Math.max(0, Math.round(value)))
+}
+
+export function clampFadeMs(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(MAX_FADE_MS, Math.max(0, Math.round(value)))
+}
 
 export interface OutputDef {
   id: string
   name: string
+  /** Missing kind is a screen. Older show files predate OSC and MIDI outputs. */
+  kind?: OutputKind
+  /** OSC destination. */
+  host?: string
+  port?: number
+  /** MIDI output port name on the show server. */
+  midiPort?: string
 }
 
 export interface CueAction {
@@ -15,17 +46,47 @@ export interface CueAction {
   fileName?: string
   loop?: boolean
   volume?: number
+  oscAddress?: string
+  oscArgs?: OscArg[]
+  midiMessage?: MidiMessageKind
+  /** 1–16 */
+  midiChannel?: number
+  /** Note, controller, or program, 0–127 */
+  midiData1?: number
+  /** Velocity or control value, 0–127 */
+  midiData2?: number
+  /** Ramp this layer in from silence or from transparent. */
+  fadeInMs?: number
+  /** Ramp this layer out when a later cue replaces it. */
+  fadeOutMs?: number
+  /** On start, fade out the layer this action replaces. */
+  fadeOthers?: boolean
+  /** Fade action: milliseconds to reach `volume`. */
+  durationMs?: number
+  titleText?: string
 }
 
 export interface Cue {
   id: string
   name: string
-  continue: 'manual'
+  continue: CueContinue
+  /** Milliseconds after this cue's goAt before the successor fires. Used when continue is auto. */
+  autoAfterMs?: number
+  /** When set, that cue fires next instead of the following row. */
+  loopToCueId?: string
+  /** Shown under the cue name. Operators still see it while the show is locked. */
+  note?: string
+  /** GO is accepted immediately. Actions start this many milliseconds later. */
+  preWaitMs?: number
+  /** Audio or video action whose end fires the next cue when continue is follow. */
+  followActionId?: string
   actions: CueAction[]
 }
 
 export interface ShowFile {
   name: string
+  /** Edits are rejected. GO, standby, fade, and panic still work. */
+  locked?: boolean
   outputs: OutputDef[]
   cues: Cue[]
 }
@@ -36,6 +97,9 @@ export interface OutputLook {
   goAt: number
   visual: CueAction | null
   audio: CueAction | null
+  /** Absolute level after a fade action. Omitted means the action's own volume. */
+  audioLevel?: number
+  visualLevel?: number
 }
 
 export interface ControllerPresence {
@@ -51,12 +115,27 @@ export interface OutputPresence {
   arm: ArmState
 }
 
+export interface PendingAuto {
+  cueId: string
+  goAt: number
+  /** Set while the next cue waits for a media end instead of a clock time. */
+  followCueId?: string
+  followActionId?: string
+}
+
 export interface LiveSnapshot {
   revision: number
   standbyCueId: string | null
+  pendingAuto: PendingAuto | null
   looks: Record<string, OutputLook | null>
   controllers: ControllerPresence[]
   outputs: OutputPresence[]
+  /** Last OSC or MIDI message fired on each output. Screens stay null. */
+  sent: Record<string, string | null>
+  /** MIDI output names currently available on the show server. */
+  midiPorts: string[]
+  /** Server time when an Esc fade finishes and the screens go black. */
+  fadingUntil: number | null
 }
 
 export interface ActionPatch {
@@ -66,6 +145,17 @@ export interface ActionPatch {
   fileName?: string | null
   loop?: boolean
   volume?: number
+  oscAddress?: string
+  oscArgs?: OscArg[]
+  midiMessage?: MidiMessageKind
+  midiChannel?: number
+  midiData1?: number
+  midiData2?: number
+  fadeInMs?: number
+  fadeOutMs?: number
+  fadeOthers?: boolean
+  durationMs?: number
+  titleText?: string
 }
 
 export type ClientMessage =
@@ -75,14 +165,28 @@ export type ClientMessage =
   | { type: 'renameShow'; name: string }
   | { type: 'go'; cueId: string }
   | { type: 'panic' }
+  | { type: 'fadeStop' }
   | { type: 'setStandby'; cueId: string }
+  | { type: 'ended'; cueId: string; actionId: string }
+  | { type: 'setLocked'; locked: boolean }
   | { type: 'clock'; seq: number; clientSent: number }
   | { type: 'armStatus'; cueId: string; outputId: string; ready: boolean }
-  | { type: 'addOutput'; name: string }
+  | { type: 'addOutput'; name: string; kind: OutputKind }
+  | { type: 'updateOutput'; outputId: string; host?: string; port?: number; midiPort?: string }
   | { type: 'renameOutput'; outputId: string; name: string }
   | { type: 'removeOutput'; outputId: string }
   | { type: 'addCue' }
-  | { type: 'updateCue'; cueId: string; name: string }
+  | {
+      type: 'updateCue'
+      cueId: string
+      name?: string
+      continue?: CueContinue
+      autoAfterMs?: number
+      loopToCueId?: string | null
+      note?: string
+      preWaitMs?: number
+      followActionId?: string | null
+    }
   | { type: 'deleteCue'; cueId: string }
   | { type: 'moveCue'; cueId: string; direction: 'up' | 'down' }
   | { type: 'addAction'; cueId: string; outputId: string; kind: MediaKind }
@@ -96,9 +200,12 @@ export type ServerMessage =
   | { type: 'fire'; cueId: string; goAt: number; actions: CueAction[] }
   | { type: 'sync'; look: OutputLook | null }
   | { type: 'panic' }
+  | { type: 'fadeOut'; doneAt: number }
   | { type: 'rejected'; reason: string }
 
-const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout']
+const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'fade', 'title']
+const SCREEN_KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'fade', 'title']
+const MIDI_MESSAGES: readonly MidiMessageKind[] = ['noteOn', 'noteOff', 'cc', 'program']
 
 export function clipText(value: string, max: number): string {
   return value.trim().slice(0, max)
@@ -106,6 +213,182 @@ export function clipText(value: string, max: number): string {
 
 export function isMediaKind(value: unknown): value is MediaKind {
   return typeof value === 'string' && (KINDS as readonly string[]).includes(value)
+}
+
+export function isOutputKind(value: unknown): value is OutputKind {
+  return value === 'screen' || value === 'osc' || value === 'midi'
+}
+
+export function isMidiMessage(value: unknown): value is MidiMessageKind {
+  return typeof value === 'string' && (MIDI_MESSAGES as readonly string[]).includes(value)
+}
+
+export function outputKindOf(output: Pick<OutputDef, 'kind'>): OutputKind {
+  return output.kind === 'osc' || output.kind === 'midi' ? output.kind : 'screen'
+}
+
+export function mediaKindsFor(kind: OutputKind): readonly MediaKind[] {
+  if (kind === 'osc') return ['osc']
+  if (kind === 'midi') return ['midi']
+  return SCREEN_KINDS
+}
+
+export function isOscAddress(value: string): boolean {
+  return value.length >= 1 && value.length <= 200 && /^\/[^\s#*,?\[\]{}]*$/.test(value)
+}
+
+export function isOscHost(value: string): boolean {
+  if (value.length < 1 || value.length > 253) return false
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(value)) {
+    return value.split('.').every((part) => {
+      const n = Number(part)
+      return n <= 255 && String(n) === part
+    })
+  }
+  return /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$/.test(value)
+}
+
+export function isUdpPort(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= 65535
+}
+
+export function clampMidiChannel(value: number): number {
+  if (!Number.isFinite(value)) return 1
+  return Math.min(16, Math.max(1, Math.round(value)))
+}
+
+export function clampMidiByte(value: number, fallback = 0): number {
+  if (!Number.isFinite(value)) return fallback
+  return Math.min(127, Math.max(0, Math.round(value)))
+}
+
+export function sanitizeOscArgs(value: unknown): OscArg[] {
+  if (!Array.isArray(value)) return []
+  const args: OscArg[] = []
+  for (const item of value) {
+    if (args.length >= 32 || !isRecord(item)) continue
+    if (item.type === 'T' || item.type === 'F') {
+      args.push({ type: item.type })
+      continue
+    }
+    if (item.type === 'i' || item.type === 'f') {
+      const n = typeof item.value === 'number' ? item.value : Number.NaN
+      if (!Number.isFinite(n)) continue
+      args.push({
+        type: item.type,
+        value: item.type === 'i' ? Math.min(2147483647, Math.max(-2147483648, Math.trunc(n))) : n,
+      })
+      continue
+    }
+    if (item.type === 's' && typeof item.value === 'string') args.push({ type: 's', value: clipText(item.value, 200) })
+  }
+  return args
+}
+
+export function midiBytes(action: CueAction): number[] | null {
+  if (action.kind !== 'midi') return null
+  const channel = clampMidiChannel(action.midiChannel ?? 1) - 1
+  const data1 = clampMidiByte(action.midiData1 ?? 60, 60)
+  const data2 = clampMidiByte(action.midiData2 ?? 127, 127)
+  if (action.midiMessage === 'noteOff') return [0x80 | channel, data1, data2]
+  if (action.midiMessage === 'cc') return [0xb0 | channel, data1, data2]
+  if (action.midiMessage === 'program') return [0xc0 | channel, data1]
+  return [0x90 | channel, data1, data2]
+}
+
+/** All Sound Off and All Notes Off on every channel. */
+export function midiPanicBytes(): number[][] {
+  const messages: number[][] = []
+  for (let channel = 0; channel < 16; channel += 1) {
+    messages.push([0xb0 | channel, 120, 0], [0xb0 | channel, 123, 0])
+  }
+  return messages
+}
+
+export function actionSummary(action: CueAction): string {
+  if (action.kind === 'osc') {
+    const args = (action.oscArgs ?? []).map((arg) => {
+      if (arg.type === 'T') return 'true'
+      if (arg.type === 'F') return 'false'
+      if (arg.type === 's') return JSON.stringify(arg.value ?? '')
+      return String(arg.value ?? 0)
+    })
+    return [action.oscAddress || '/', ...args].join(' ')
+  }
+  if (action.kind === 'midi') {
+    const channel = action.midiChannel ?? 1
+    const data1 = action.midiData1 ?? 0
+    const data2 = action.midiData2 ?? 0
+    if (action.midiMessage === 'noteOff') return `Note off ${data1} · ${data2} · ch ${channel}`
+    if (action.midiMessage === 'cc') return `CC ${data1} · ${data2} · ch ${channel}`
+    if (action.midiMessage === 'program') return `Program ${data1} · ch ${channel}`
+    return `Note ${data1} · ${data2} · ch ${channel}`
+  }
+  if (action.kind === 'fade') return `Fade to ${Math.round((action.volume ?? 0) * 100)}%`
+  if (action.kind === 'title') return action.titleText?.trim() || 'Title'
+  if (action.kind === 'blackout') return 'Blackout'
+  if (action.kind === 'webpage') return action.src || 'Web page'
+  return action.fileName || action.src || action.kind
+}
+
+export function followMaster(cue: Cue): CueAction | null {
+  if (cue.continue !== 'follow') return null
+  if (cue.followActionId) return cue.actions.find((action) => action.id === cue.followActionId) ?? null
+  const playable = (action: CueAction) => (action.kind === 'audio' || action.kind === 'video') && !!action.src
+  return cue.actions.find((action) => playable(action) && !action.loop) ?? cue.actions.find(playable) ?? null
+}
+
+export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[]): string[] {
+  const warnings: string[] = []
+  for (const action of cue.actions) {
+    const output = outputs.find((item) => item.id === action.outputId)
+    const name = output?.name ?? 'Missing output'
+    if (!output) {
+      warnings.push(`${name} is no longer in the show`)
+      continue
+    }
+    if ((action.kind === 'image' || action.kind === 'video' || action.kind === 'audio') && !action.src) {
+      warnings.push(`${name} is missing a file`)
+    }
+    if (action.kind === 'webpage' && !action.src) warnings.push(`${name} is missing a page`)
+    if (action.kind === 'title' && !action.titleText?.trim()) warnings.push(`${name} title is empty`)
+    if (action.kind === 'osc' && (!action.oscAddress || !isOscAddress(action.oscAddress))) warnings.push(`${name} OSC address is missing`)
+    if (outputKindOf(output) === 'midi') {
+      if (!output.midiPort) warnings.push(`${name} has no MIDI port`)
+      else if (!midiPorts.includes(output.midiPort)) warnings.push(`${name} MIDI port is missing`)
+    }
+  }
+  if (cue.continue === 'follow') {
+    const master = followMaster(cue)
+    if (!master || (master.kind !== 'audio' && master.kind !== 'video') || !master.src) {
+      warnings.push('Follow needs an audio or video file')
+    } else if (master.loop) warnings.push('Follow master loops, so the next cue will not start')
+  }
+  return warnings
+}
+
+/** The action in this fire that replaces one layer, if any. */
+export function layerIncoming(actions: CueAction[], slot: LayerSlot): CueAction | undefined {
+  let found: CueAction | undefined
+  for (const action of actions) {
+    if (action.kind === 'osc' || action.kind === 'midi' || action.kind === 'fade') continue
+    if (action.kind === 'blackout') {
+      found = action
+      continue
+    }
+    if (slot === 'audio' ? action.kind === 'audio' : action.kind !== 'audio') found = action
+  }
+  return found
+}
+
+/** How long the outgoing layer fades away, and how long the incoming layer fades in. */
+export function layerFadeMs(outgoing: CueAction | null, incoming: CueAction | undefined): { outMs: number; inMs: number } {
+  if (!incoming || incoming.kind === 'fade' || incoming.kind === 'osc' || incoming.kind === 'midi') return { outMs: 0, inMs: 0 }
+  const inMs = incoming.kind === 'blackout' ? 0 : incoming.fadeInMs ?? 0
+  if (!outgoing) return { outMs: 0, inMs }
+  if (incoming.kind === 'blackout') return { outMs: incoming.fadeOutMs ?? outgoing.fadeOutMs ?? 0, inMs: 0 }
+  if (incoming.fadeOthers) return { outMs: incoming.fadeInMs || outgoing.fadeOutMs || DEFAULT_FADE_MS, inMs }
+  return { outMs: outgoing.fadeOutMs ?? 0, inMs }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -162,6 +445,50 @@ function readPatch(value: unknown): ActionPatch | null {
     if (typeof value.volume !== 'number' || !Number.isFinite(value.volume)) return null
     patch.volume = Math.min(1, Math.max(0, value.volume))
   }
+  if ('oscAddress' in value) {
+    if (typeof value.oscAddress !== 'string' || !isOscAddress(value.oscAddress)) return null
+    patch.oscAddress = value.oscAddress
+  }
+  if ('oscArgs' in value) {
+    if (!Array.isArray(value.oscArgs)) return null
+    patch.oscArgs = sanitizeOscArgs(value.oscArgs)
+  }
+  if ('midiMessage' in value) {
+    if (!isMidiMessage(value.midiMessage)) return null
+    patch.midiMessage = value.midiMessage
+  }
+  if ('midiChannel' in value) {
+    if (typeof value.midiChannel !== 'number') return null
+    patch.midiChannel = clampMidiChannel(value.midiChannel)
+  }
+  if ('midiData1' in value) {
+    if (typeof value.midiData1 !== 'number') return null
+    patch.midiData1 = clampMidiByte(value.midiData1, 0)
+  }
+  if ('midiData2' in value) {
+    if (typeof value.midiData2 !== 'number') return null
+    patch.midiData2 = clampMidiByte(value.midiData2, 0)
+  }
+  if ('fadeInMs' in value) {
+    if (typeof value.fadeInMs !== 'number') return null
+    patch.fadeInMs = clampFadeMs(value.fadeInMs)
+  }
+  if ('fadeOutMs' in value) {
+    if (typeof value.fadeOutMs !== 'number') return null
+    patch.fadeOutMs = clampFadeMs(value.fadeOutMs)
+  }
+  if ('fadeOthers' in value) {
+    if (typeof value.fadeOthers !== 'boolean') return null
+    patch.fadeOthers = value.fadeOthers
+  }
+  if ('durationMs' in value) {
+    if (typeof value.durationMs !== 'number') return null
+    patch.durationMs = clampFadeMs(value.durationMs)
+  }
+  if ('titleText' in value) {
+    if (typeof value.titleText !== 'string') return null
+    patch.titleText = clipText(value.titleText, 200)
+  }
   return patch
 }
 
@@ -177,10 +504,38 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       return null
     }
     case 'rename':
-    case 'renameShow':
-    case 'addOutput': {
+    case 'renameShow': {
       if (typeof value.name !== 'string') return null
       return { type: value.type, name: clipText(value.name, 80) }
+    }
+    case 'addOutput': {
+      if (typeof value.name !== 'string') return null
+      const kind = value.kind === undefined ? 'screen' : isOutputKind(value.kind) ? value.kind : null
+      if (!kind) return null
+      return { type: 'addOutput', name: clipText(value.name, 80), kind }
+    }
+    case 'updateOutput': {
+      const outputId = readId(value.outputId)
+      if (!outputId) return null
+      const msg: Extract<ClientMessage, { type: 'updateOutput' }> = { type: 'updateOutput', outputId }
+      let any = false
+      if ('host' in value) {
+        if (typeof value.host !== 'string' || !isOscHost(value.host.trim())) return null
+        msg.host = value.host.trim()
+        any = true
+      }
+      if ('port' in value) {
+        if (typeof value.port !== 'number' || !isUdpPort(value.port)) return null
+        msg.port = value.port
+        any = true
+      }
+      if ('midiPort' in value) {
+        if (typeof value.midiPort !== 'string') return null
+        msg.midiPort = clipText(value.midiPort.replace(/[\r\n]/g, ''), 200)
+        any = true
+      }
+      if (!any) return null
+      return msg
     }
     case 'go':
     case 'setStandby':
@@ -198,8 +553,18 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       return { type: 'deleteCue', cueId }
     }
     case 'panic':
+    case 'fadeStop':
     case 'addCue':
       return { type: value.type }
+    case 'setLocked':
+      if (typeof value.locked !== 'boolean') return null
+      return { type: 'setLocked', locked: value.locked }
+    case 'ended': {
+      const cueId = readId(value.cueId)
+      const actionId = readId(value.actionId)
+      if (!cueId || !actionId) return null
+      return { type: 'ended', cueId, actionId }
+    }
     case 'clock': {
       if (typeof value.seq !== 'number' || typeof value.clientSent !== 'number') return null
       return { type: 'clock', seq: value.seq, clientSent: value.clientSent }
@@ -217,8 +582,54 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
     }
     case 'updateCue': {
       const cueId = readId(value.cueId)
-      if (!cueId || typeof value.name !== 'string') return null
-      return { type: 'updateCue', cueId, name: clipText(value.name, 80) }
+      if (!cueId) return null
+      const msg: Extract<ClientMessage, { type: 'updateCue' }> = { type: 'updateCue', cueId }
+      let any = false
+      if ('name' in value) {
+        if (typeof value.name !== 'string') return null
+        msg.name = clipText(value.name, 80)
+        any = true
+      }
+      if ('continue' in value) {
+        if (value.continue !== 'manual' && value.continue !== 'auto' && value.continue !== 'follow') return null
+        msg.continue = value.continue
+        any = true
+      }
+      if ('autoAfterMs' in value) {
+        if (typeof value.autoAfterMs !== 'number') return null
+        msg.autoAfterMs = clampAutoAfterMs(value.autoAfterMs)
+        any = true
+      }
+      if ('preWaitMs' in value) {
+        if (typeof value.preWaitMs !== 'number') return null
+        msg.preWaitMs = clampAutoAfterMs(value.preWaitMs)
+        any = true
+      }
+      if ('note' in value) {
+        if (typeof value.note !== 'string') return null
+        msg.note = clipText(value.note, 400)
+        any = true
+      }
+      if ('followActionId' in value) {
+        if (value.followActionId === null) msg.followActionId = null
+        else {
+          const followActionId = readId(value.followActionId)
+          if (!followActionId) return null
+          msg.followActionId = followActionId
+        }
+        any = true
+      }
+      if ('loopToCueId' in value) {
+        if (value.loopToCueId === null) msg.loopToCueId = null
+        else {
+          const loopToCueId = readId(value.loopToCueId)
+          if (!loopToCueId) return null
+          msg.loopToCueId = loopToCueId
+        }
+        any = true
+      }
+      if (!any) return null
+      return msg
     }
     case 'moveCue': {
       const cueId = readId(value.cueId)
@@ -277,6 +688,9 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
       return { type: 'sync', look: (value.look as OutputLook | null) ?? null }
     case 'panic':
       return { type: 'panic' }
+    case 'fadeOut':
+      if (typeof value.doneAt !== 'number' || !Number.isFinite(value.doneAt)) return null
+      return { type: 'fadeOut', doneAt: value.doneAt }
     case 'rejected':
       if (typeof value.reason !== 'string') return null
       return { type: 'rejected', reason: value.reason }
@@ -291,8 +705,10 @@ function cloneAction(action: CueAction): CueAction {
 
 /**
  * Fold a cue's actions for one output onto the look already playing there.
- * Image and web page replace the picture. Video replaces the picture.
- * Audio replaces the audio bed. Blackout clears both. Other layers stay.
+ * Image, web page, and title replace the picture. Video replaces the picture.
+ * Audio replaces the audio bed. Blackout clears both. A fade ducks the
+ * current level and leaves the media in place. OSC and MIDI are one-shot
+ * messages and leave the picture and the audio bed alone.
  */
 export function reduceLook(
   prev: OutputLook | null,
@@ -302,18 +718,34 @@ export function reduceLook(
 ): OutputLook | null {
   let visual = prev?.visual ? cloneAction(prev.visual) : null
   let audio = prev?.audio ? cloneAction(prev.audio) : null
+  let audioLevel = prev?.audioLevel
+  let visualLevel = prev?.visualLevel
   for (const action of actions) {
+    if (action.kind === 'osc' || action.kind === 'midi') continue
+    if (action.kind === 'fade') {
+      const level = Math.min(1, Math.max(0, action.volume ?? 0))
+      audioLevel = level
+      visualLevel = level
+      continue
+    }
     if (action.kind === 'blackout') {
       visual = null
       audio = null
+      audioLevel = undefined
+      visualLevel = undefined
     } else if (action.kind === 'audio') {
       audio = cloneAction(action)
+      audioLevel = undefined
     } else {
       visual = cloneAction(action)
+      visualLevel = undefined
     }
   }
   if (!visual && !audio) return null
-  return { cueId, goAt, visual, audio }
+  const look: OutputLook = { cueId, goAt, visual, audio }
+  if (audioLevel !== undefined) look.audioLevel = audioLevel
+  if (visualLevel !== undefined) look.visualLevel = visualLevel
+  return look
 }
 
 export function sameMedia(a: CueAction | null, b: CueAction | null): boolean {
@@ -322,6 +754,7 @@ export function sameMedia(a: CueAction | null, b: CueAction | null): boolean {
   return (
     a.kind === b.kind &&
     (a.src ?? '') === (b.src ?? '') &&
+    (a.titleText ?? '') === (b.titleText ?? '') &&
     !!a.loop === !!b.loop &&
     (a.volume ?? 1) === (b.volume ?? 1)
   )
@@ -330,5 +763,5 @@ export function sameMedia(a: CueAction | null, b: CueAction | null): boolean {
 export function sameLook(a: OutputLook | null, b: OutputLook | null): boolean {
   if (a === b) return true
   if (!a || !b) return !a && !b
-  return sameMedia(a.visual, b.visual) && sameMedia(a.audio, b.audio)
+  return sameMedia(a.visual, b.visual) && sameMedia(a.audio, b.audio) && a.audioLevel === b.audioLevel && a.visualLevel === b.visualLevel
 }

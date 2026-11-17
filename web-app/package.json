@@ -12,6 +12,7 @@
     "verify": "tsx scripts/verify-sync.ts"
   },
   "dependencies": {
+    "@julusian/midi": "^3.8.1",
     "express": "^4.22.3",
     "multer": "^2.5.0",
     "react": "^19.3.1",
