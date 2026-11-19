@@ -2,9 +2,9 @@ services:
   synclab:
     build: ./web-app
     ports:
-      - "87:87"
+      - "8788:8788"
     environment:
-      PORT: "87"
+      PORT: "8788"
       HOST: "0.0.0.0"
       DATA_DIR: /data
     volumes:

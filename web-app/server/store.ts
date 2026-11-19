@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { normalizeCueList } from '../shared/cue-list'
 import {
   clampAutoAfterMs,
   clampFadeMs,
@@ -157,7 +158,20 @@ function readCue(value: unknown, outputs: OutputDef[]): Cue | null {
   if (typeof value.followActionId === 'string' && actions.some((action) => action.id === value.followActionId)) {
     cue.followActionId = value.followActionId
   }
+  if (value.role === 'group') {
+    cue.role = 'group'
+    cue.actions = []
+  }
+  if (typeof value.parentId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.parentId.trim())) {
+    cue.parentId = value.parentId.trim()
+  }
+  if (value.collapsed === true) cue.collapsed = true
   return cue
+}
+
+export function readCueList(value: unknown, outputs: OutputDef[]): Cue[] {
+  if (!Array.isArray(value)) return []
+  return normalizeCueList(value.map((cue) => readCue(cue, outputs)).filter((cue): cue is Cue => !!cue))
 }
 
 function readLook(value: unknown, outputs: OutputDef[]): OutputLook | null {
@@ -180,13 +194,9 @@ export function sanitizeShow(value: unknown): Persisted {
     ? value.outputs.map(readOutput).filter((output): output is OutputDef => !!output)
     : []
   const outputIds = new Set(outputs.map((output) => output.id))
-  const cues = Array.isArray(value.cues)
-    ? value.cues.map((cue) => readCue(cue, outputs)).filter((cue): cue is Cue => !!cue)
-    : []
-  const cueIds = new Set(cues.map((cue) => cue.id))
-  for (const cue of cues) {
-    if (cue.loopToCueId && !cueIds.has(cue.loopToCueId)) delete cue.loopToCueId
-  }
+  const cues = normalizeCueList(
+    Array.isArray(value.cues) ? value.cues.map((cue) => readCue(cue, outputs)).filter((cue): cue is Cue => !!cue) : [],
+  )
   const name = typeof value.name === 'string' && value.name.trim() ? clipText(value.name, 80) : fallback.name
   let standbyCueId = typeof value.standbyCueId === 'string' ? value.standbyCueId : null
   if (standbyCueId && !cues.some((cue) => cue.id === standbyCueId)) standbyCueId = cues[0]?.id ?? null

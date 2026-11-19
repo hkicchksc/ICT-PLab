@@ -47,10 +47,10 @@ npm install
 npm run dev
 ```
 
-- Controller: [http://localhost:5173](http://localhost:5173)
-- API, media, and WebSocket: port **8787** (Vite proxies `/api`, `/media`, and `/ws`)
+- Controller: [http://localhost:5178](http://localhost:5178)
+- API, media, and WebSocket: port **8788** (Vite proxies `/api`, `/media`, and `/ws`)
 
-The server prints LAN addresses on startup. Open those on other machines, using the Vite port **5173** while developing. Each output card on the controller shows the URL to open, for example `http://192.168.1.20:5173/out/stage-left`.
+The server prints LAN addresses on startup. Open those on other machines, using the Vite port **5178** while developing. Each output card on the controller shows the URL to open, for example `http://192.168.1.20:5178/out/stage-left`.
 
 Other scripts, from `web-app`:
 
@@ -71,7 +71,7 @@ From the repository root:
 docker compose up --build
 ```
 
-Open [http://localhost:8787](http://localhost:8787). The show file and uploads are stored in `web-app/data` on the host (`DATA_DIR=/data` inside the container).
+Open [http://localhost:8788](http://localhost:8788). The show file and uploads are stored in `web-app/data` on the host (`DATA_DIR=/data` inside the container).
 
 ## Run a production build without Docker
 
@@ -82,11 +82,11 @@ npm run build
 npm start
 ```
 
-The controller and the output pages are then both served on port **8787**.
+The controller and the output pages are then both served on port **8788**.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORT` | `8787` | HTTP and WebSocket port |
+| `PORT` | `8788` | HTTP and WebSocket port |
 | `HOST` | `0.0.0.0` | Bind address |
 | `DATA_DIR` | `web-app/data` | Directory for `show.json` and `media/` |
 

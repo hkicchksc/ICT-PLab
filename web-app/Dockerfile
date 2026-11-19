@@ -8,7 +8,7 @@ RUN npm run build
 FROM node:lts-slim
 WORKDIR /app
 ENV NODE_ENV=production \
-    PORT=87 \
+    PORT=8788 \
     HOST=0.0.0.0 \
     DATA_DIR=/data
 COPY package.json package-lock.json ./
@@ -16,5 +16,5 @@ RUN npm ci --omit=dev && npm install --no-save tsx@4
 COPY --from=build /app/dist ./dist
 COPY server ./server
 COPY shared ./shared
-EXPOSE 87
+EXPOSE 8788
 CMD ["npx", "tsx", "server/index.ts"]

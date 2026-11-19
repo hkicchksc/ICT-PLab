@@ -80,6 +80,12 @@ export interface Cue {
   preWaitMs?: number
   /** Audio or video action whose end fires the next cue when continue is follow. */
   followActionId?: string
+  /** A group fires every child cue together. Children store parentId. */
+  role?: 'group'
+  /** Set when this cue sits inside a group. */
+  parentId?: string
+  /** Group rows hide their children in the cue list. */
+  collapsed?: boolean
   actions: CueAction[]
 }
 
@@ -186,9 +192,15 @@ export type ClientMessage =
       note?: string
       preWaitMs?: number
       followActionId?: string | null
+      collapsed?: boolean
     }
   | { type: 'deleteCue'; cueId: string }
+  | { type: 'deleteCues'; cueIds: string[] }
   | { type: 'moveCue'; cueId: string; direction: 'up' | 'down' }
+  | { type: 'moveCues'; cueIds: string[]; direction: 'up' | 'down' }
+  | { type: 'groupCues'; cueIds: string[] }
+  | { type: 'ungroupCues'; cueIds: string[] }
+  | { type: 'pasteCues'; afterCueId: string | null; cues: Cue[] }
   | { type: 'addAction'; cueId: string; outputId: string; kind: MediaKind }
   | { type: 'updateAction'; cueId: string; actionId: string; patch: ActionPatch }
   | { type: 'removeAction'; cueId: string; actionId: string }
@@ -400,6 +412,17 @@ function readId(value: unknown): string | null {
   const id = value.trim()
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return null
   return id
+}
+
+function readIdList(value: unknown, max = 100): string[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > max) return null
+  const ids: string[] = []
+  for (const item of value) {
+    const id = readId(item)
+    if (!id || ids.includes(id)) return null
+    ids.push(id)
+  }
+  return ids
 }
 
 export function isSafeSrc(src: string): boolean {
@@ -628,6 +651,11 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
         }
         any = true
       }
+      if ('collapsed' in value) {
+        if (typeof value.collapsed !== 'boolean') return null
+        msg.collapsed = value.collapsed
+        any = true
+      }
       if (!any) return null
       return msg
     }
@@ -635,6 +663,25 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       const cueId = readId(value.cueId)
       if (!cueId || (value.direction !== 'up' && value.direction !== 'down')) return null
       return { type: 'moveCue', cueId, direction: value.direction }
+    }
+    case 'deleteCues':
+    case 'groupCues':
+    case 'ungroupCues': {
+      const cueIds = readIdList(value.cueIds)
+      if (!cueIds) return null
+      return { type: value.type, cueIds }
+    }
+    case 'moveCues': {
+      const cueIds = readIdList(value.cueIds)
+      if (!cueIds || (value.direction !== 'up' && value.direction !== 'down')) return null
+      return { type: 'moveCues', cueIds, direction: value.direction }
+    }
+    case 'pasteCues': {
+      const afterCueId = value.afterCueId === null ? null : readId(value.afterCueId)
+      if (value.afterCueId !== null && !afterCueId) return null
+      if (!Array.isArray(value.cues) || value.cues.length < 1 || value.cues.length > 100) return null
+      if (!value.cues.every((cue) => isRecord(cue) && typeof cue.name === 'string')) return null
+      return { type: 'pasteCues', afterCueId, cues: value.cues as Cue[] }
     }
     case 'addAction': {
       const cueId = readId(value.cueId)

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { groupMembers, moveCueIds } from '@shared/cue-list'
 import {
   DEFAULT_AUTO_AFTER_MS,
   DEFAULT_FADE_MS,
@@ -89,6 +90,41 @@ function followMark(cue: Cue, cues: Cue[]): string | null {
   return `Loop → ${targetName} · ${after}`
 }
 
+function cueNumbers(cues: Cue[]): Map<string, string> {
+  const map = new Map<string, string>()
+  let top = 0
+  const counts = new Map<string, number>()
+  for (const cue of cues) {
+    if (cue.parentId) {
+      const count = (counts.get(cue.parentId) ?? 0) + 1
+      counts.set(cue.parentId, count)
+      map.set(cue.id, `${map.get(cue.parentId) ?? '?'}.${count}`)
+      continue
+    }
+    top += 1
+    map.set(cue.id, String(top))
+  }
+  return map
+}
+
+function childCues(cues: Cue[], cue: Cue): Cue[] {
+  return cue.role === 'group' ? cues.filter((item) => item.parentId === cue.id) : []
+}
+
+function actionsOf(cues: Cue[], cue: Cue): CueAction[] {
+  if (cue.role === 'group') return childCues(cues, cue).flatMap((item) => item.actions)
+  return cue.actions
+}
+
+function warningsFor(cue: Cue, cues: Cue[], outputs: ShowFile['outputs'], midiPorts: string[]): string[] {
+  if (cue.role !== 'group') return cueWarnings(cue, outputs, midiPorts)
+  return childCues(cues, cue).flatMap((item) => cueWarnings(item, outputs, midiPorts))
+}
+
+function sameCueOrder(cues: Cue[], next: Cue[]): boolean {
+  return next.length === cues.length && next.every((cue, index) => cue.id === cues[index]?.id)
+}
+
 function followMode(cue: Cue): 'wait' | 'auto' | 'follow' | 'loop' {
   if (cue.continue === 'follow') return 'follow'
   if (cue.continue !== 'auto') return 'wait'
@@ -113,10 +149,15 @@ export function ControllerApp() {
   const sockRef = useRef<ShowSocket | null>(null)
   const knownCueIds = useRef<Set<string>>(new Set())
   const selectNew = useRef(false)
+  const anchorRef = useRef<string | null>(null)
+  const pendingSelect = useRef<((cues: Cue[]) => { id: string; ids: string[] } | null) | null>(null)
   const [status, setStatus] = useState<SocketStatus>('connecting')
   const [show, setShow] = useState<ShowFile | null>(null)
   const [live, setLive] = useState<LiveSnapshot | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [clipboard, setClipboard] = useState<Cue[] | null>(null)
+  const [openActions, setOpenActions] = useState<Set<string>>(new Set())
   const [hosts, setHosts] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   const [uploadingId, setUploadingId] = useState<string | null>(null)
@@ -144,7 +185,18 @@ export function ControllerApp() {
           const fresh = msg.show.cues.find((cue) => !knownCueIds.current.has(cue.id))
           if (fresh) {
             setSelectedId(fresh.id)
+            setSelectedIds([fresh.id])
+            anchorRef.current = fresh.id
             selectNew.current = false
+          }
+        }
+        if (pendingSelect.current) {
+          const picked = pendingSelect.current(msg.show.cues)
+          if (picked) {
+            setSelectedId(picked.id)
+            setSelectedIds(picked.ids)
+            anchorRef.current = picked.id
+            pendingSelect.current = null
           }
         }
         knownCueIds.current = new Set(msg.show.cues.map((cue) => cue.id))
@@ -176,11 +228,18 @@ export function ControllerApp() {
 
   useEffect(() => {
     if (!show) return
-    setSelectedId((current) => {
-      if (current && show.cues.some((cue) => cue.id === current)) return current
-      return live?.standbyCueId ?? show.cues[0]?.id ?? null
+    const ids = new Set(show.cues.map((cue) => cue.id))
+    setSelectedIds((current) => {
+      const next = current.filter((id) => ids.has(id))
+      return next.length === current.length ? current : next
     })
-  }, [show, live?.standbyCueId])
+    setSelectedId((current) => {
+      if (current && ids.has(current)) return current
+      const still = selectedIds.filter((id) => ids.has(id))
+      if (still.length) return still[still.length - 1]
+      return live?.standbyCueId && ids.has(live.standbyCueId) ? live.standbyCueId : (show.cues[0]?.id ?? null)
+    })
+  }, [show, live?.standbyCueId, selectedIds])
 
   useEffect(() => {
     document.querySelector('[data-standby="true"]')?.scrollIntoView({ block: 'nearest' })
@@ -210,10 +269,130 @@ export function ControllerApp() {
     else send({ type: 'fadeStop' })
   }, [live?.fadingUntil, send, skew, status])
 
+  const chosenIds = useCallback((): string[] => {
+    if (selectedIds.length) return selectedIds
+    return selectedId ? [selectedId] : []
+  }, [selectedId, selectedIds])
+
+  const copyCues = useCallback(() => {
+    const cues = show?.cues
+    if (!cues) return
+    const ids = new Set(chosenIds())
+    const taken = new Set<string>()
+    const out: Cue[] = []
+    for (const cue of cues) {
+      if (taken.has(cue.id) || !ids.has(cue.id)) continue
+      if (cue.role === 'group') {
+        out.push(cue)
+        taken.add(cue.id)
+        for (const child of cues) {
+          if (child.parentId !== cue.id) continue
+          out.push(child)
+          taken.add(child.id)
+        }
+        continue
+      }
+      const copy: Cue = { ...cue, actions: cue.actions.map((action) => ({ ...action, oscArgs: action.oscArgs?.map((arg) => ({ ...arg })) })) }
+      delete copy.parentId
+      out.push(copy)
+      taken.add(cue.id)
+    }
+    if (out.length) setClipboard(structuredClone(out))
+  }, [chosenIds, show])
+
+  const pasteCues = useCallback(() => {
+    if (!clipboard?.length || !show || show.locked) return
+    const ids = new Set(chosenIds())
+    const last = [...show.cues].reverse().find((cue) => ids.has(cue.id))
+    const before = new Set(show.cues.map((cue) => cue.id))
+    pendingSelect.current = (cues) => {
+      const fresh = cues.filter((cue) => !before.has(cue.id))
+      if (!fresh.length) return null
+      return { id: fresh[0].id, ids: fresh.map((cue) => cue.id) }
+    }
+    send({ type: 'pasteCues', afterCueId: last?.id ?? null, cues: clipboard })
+  }, [chosenIds, clipboard, send, show])
+
+  const groupSelected = useCallback(() => {
+    if (!show || show.locked) return
+    const ids = chosenIds()
+    if (groupMembers(show.cues, ids).length < 2) return
+    const before = new Set(show.cues.map((cue) => cue.id))
+    pendingSelect.current = (cues) => {
+      const fresh = cues.find((cue) => cue.role === 'group' && !before.has(cue.id))
+      return fresh ? { id: fresh.id, ids: [fresh.id] } : null
+    }
+    send({ type: 'groupCues', cueIds: ids })
+  }, [chosenIds, send, show])
+
+  const ungroupSelected = useCallback(() => {
+    if (!show || show.locked) return
+    const ids = chosenIds().filter((id) => show.cues.some((cue) => cue.id === id && cue.role === 'group'))
+    if (!ids.length) return
+    send({ type: 'ungroupCues', cueIds: ids })
+  }, [chosenIds, send, show])
+
+  const deleteSelected = useCallback(() => {
+    if (!show || show.locked) return
+    const ids = chosenIds()
+    if (!ids.length) return
+    if (ids.length === 1) send({ type: 'deleteCue', cueId: ids[0] })
+    else send({ type: 'deleteCues', cueIds: ids })
+  }, [chosenIds, send, show])
+
+  const selectCue = useCallback(
+    (event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, cueId: string, visible: string[]) => {
+      if (event.shiftKey && anchorRef.current) {
+        const start = visible.indexOf(anchorRef.current)
+        const end = visible.indexOf(cueId)
+        if (start >= 0 && end >= 0) {
+          const [lo, hi] = start < end ? [start, end] : [end, start]
+          setSelectedIds(visible.slice(lo, hi + 1))
+          setSelectedId(cueId)
+          return
+        }
+      }
+      if (event.metaKey || event.ctrlKey) {
+        setSelectedIds((current) => {
+          const base = current.length ? current : selectedId ? [selectedId] : []
+          return base.includes(cueId) ? base.filter((id) => id !== cueId) : [...base, cueId]
+        })
+        setSelectedId(cueId)
+        anchorRef.current = cueId
+        return
+      }
+      setSelectedIds([cueId])
+      setSelectedId(cueId)
+      anchorRef.current = cueId
+    },
+    [selectedId],
+  )
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
-      if (target?.closest('input, textarea, select')) return
+      if (target?.closest('input, textarea, select, .field-name')) return
+      const key = event.key.toLowerCase()
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'c') {
+        event.preventDefault()
+        copyCues()
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'v') {
+        event.preventDefault()
+        pasteCues()
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'g') {
+        event.preventDefault()
+        groupSelected()
+        return
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && !event.repeat) {
+        event.preventDefault()
+        deleteSelected()
+        return
+      }
       if (event.code === 'Space' && !event.repeat) {
         event.preventDefault()
         go()
@@ -225,9 +404,9 @@ export function ControllerApp() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [fadeOrCut, go])
+  }, [copyCues, deleteSelected, fadeOrCut, go, groupSelected, pasteCues])
 
-  const targetIds = new Set(standby?.actions.map((action) => action.outputId) ?? [])
+  const targetIds = new Set(standby && show ? actionsOf(show.cues, standby).map((action) => action.outputId) : [])
   const nameOf = (outputId: string) => show?.outputs.find((output) => output.id === outputId)?.name ?? outputId
   const kindOfId = (outputId: string) => outputKindOf(show?.outputs.find((output) => output.id === outputId) ?? { kind: 'screen' })
   const loadingNames = (live?.outputs ?? [])
@@ -263,6 +442,17 @@ export function ControllerApp() {
       setUploadingId(null)
     }
   }
+
+  const picked = new Set(chosenIds())
+  const numbers = cueNumbers(show?.cues ?? [])
+  const visibleCues = (show?.cues ?? []).filter((cue) => {
+    if (!cue.parentId) return true
+    const parent = show?.cues.find((item) => item.id === cue.parentId)
+    return !(parent?.role === 'group' && parent.collapsed)
+  })
+  const visibleIds = visibleCues.map((cue) => cue.id)
+  const canGroup = !!show && !show.locked && groupMembers(show.cues, [...picked]).length >= 2
+  const canUngroup = !!show && !show.locked && [...picked].some((id) => show.cues.some((cue) => cue.id === id && cue.role === 'group'))
 
   return (
     <div className="app">
@@ -316,12 +506,13 @@ export function ControllerApp() {
       <div className="workspace">
         <aside className="cues">
           <div className="panel-head">
-            <h2>Cues</h2>
+            <h2>Cues{picked.size > 1 ? ` · ${picked.size}` : ''}</h2>
             <button
               type="button"
               className="text-btn"
               disabled={!!show?.locked}
               onClick={() => {
+                pendingSelect.current = null
                 selectNew.current = true
                 send({ type: 'addCue' })
               }}
@@ -329,54 +520,115 @@ export function ControllerApp() {
               Add cue
             </button>
           </div>
+          <div className="cue-tools">
+            <button type="button" className="text-btn" disabled={!canGroup} title="Put the selected cues in a group. GO fires them together." onClick={groupSelected}>
+              Group
+            </button>
+            <button type="button" className="text-btn" disabled={!canUngroup} title="Take the selected cues out of their group." onClick={ungroupSelected}>
+              Ungroup
+            </button>
+            <button type="button" className="text-btn" disabled={picked.size === 0} title="Copy the selected cues" onClick={copyCues}>
+              Copy
+            </button>
+            <button type="button" className="text-btn" disabled={!clipboard?.length || !!show?.locked} title="Paste after the selection" onClick={pasteCues}>
+              Paste
+            </button>
+          </div>
           <div className="cue-scroll">
-            {show?.cues.map((cue, index) => {
+            {visibleCues.map((cue) => {
               const isStandby = cue.id === live?.standbyCueId
-              const isSelected = cue.id === selectedId
-              const mark = followMark(cue, show.cues)
-              const warnings = cueWarnings(cue, show.outputs, live?.midiPorts ?? [])
+              const isSelected = picked.has(cue.id)
+              const mark = followMark(cue, show?.cues ?? [])
+              const kids = show ? childCues(show.cues, cue) : []
+              const warnings = show ? warningsFor(cue, show.cues, show.outputs, live?.midiPorts ?? []) : []
               const waiting = live?.pendingAuto?.cueId === cue.id ? live.pendingAuto : null
               const remain = waiting && !waiting.followCueId ? waiting.goAt - (now + skew) : null
               const followWait = waiting?.followCueId ? 'when media ends' : ''
+              const groupLine = cue.role === 'group' ? `${kids.length} ${kids.length === 1 ? 'cue' : 'cues'}` : ''
+              const moveIds = picked.has(cue.id) && picked.size > 1 ? [...picked] : [cue.id]
+              const actionsOpen = openActions.has(cue.id)
+              const showActions = cue.role !== 'group' && cue.actions.length > 0
               return (
-                <div
-                  key={cue.id}
-                  className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}`}
-                  data-standby={isStandby ? 'true' : 'false'}
-                >
-                  <button type="button" className="cue-main" onClick={() => setSelectedId(cue.id)} onDoubleClick={() => send({ type: 'setStandby', cueId: cue.id })}>
-                    <span className="num">{index + 1}</span>
-                    <span className="cue-text">
-                      <span className="cue-name">{cue.name}</span>
-                      {cue.note && <span className="cue-note">{cue.note}</span>}
-                      {(mark || remain !== null || followWait) && (
-                        <span className="cue-follow">
-                          {mark}
-                          {mark && (remain !== null || followWait) ? ' · ' : ''}
-                          {remain !== null ? `in ${formatRemain(remain)}` : followWait}
+                <div key={cue.id} className={cue.parentId ? 'cue-block is-child' : 'cue-block'}>
+                  <div className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${cue.role === 'group' ? ' is-group' : ''}`} data-standby={isStandby ? 'true' : 'false'}>
+                    {cue.role === 'group' ? (
+                      <button
+                        type="button"
+                        className="twist"
+                        aria-expanded={!cue.collapsed}
+                        aria-label={cue.collapsed ? 'Expand group' : 'Collapse group'}
+                        onClick={() => send({ type: 'updateCue', cueId: cue.id, collapsed: !cue.collapsed })}
+                      >
+                        {cue.collapsed ? '▸' : '▾'}
+                      </button>
+                    ) : showActions ? (
+                      <button
+                        type="button"
+                        className="twist"
+                        aria-expanded={actionsOpen}
+                        aria-label={actionsOpen ? 'Hide actions' : 'Show actions'}
+                        onClick={() =>
+                          setOpenActions((current) => {
+                            const next = new Set(current)
+                            if (next.has(cue.id)) next.delete(cue.id)
+                            else next.add(cue.id)
+                            return next
+                          })
+                        }
+                      >
+                        {actionsOpen ? '▾' : '▸'}
+                      </button>
+                    ) : (
+                      <span className="twist-spacer" />
+                    )}
+                    <button type="button" className="cue-main" onClick={(event) => selectCue(event, cue.id, visibleIds)} onDoubleClick={() => send({ type: 'setStandby', cueId: cue.id })}>
+                      <span className="num">{numbers.get(cue.id)}</span>
+                      <span className="cue-text">
+                        <span className="cue-name">{cue.name}</span>
+                        {cue.note && <span className="cue-note">{cue.note}</span>}
+                        {(mark || groupLine || remain !== null || followWait) && (
+                          <span className="cue-follow">
+                            {mark || groupLine}
+                            {(mark || groupLine) && (remain !== null || followWait) ? ' · ' : ''}
+                            {remain !== null ? `in ${formatRemain(remain)}` : followWait}
+                          </span>
+                        )}
+                      </span>
+                      {warnings.length > 0 && (
+                        <span className="warn-badge" title={warnings.join('\n')}>
+                          {warnings.length}
                         </span>
                       )}
-                    </span>
-                    {warnings.length > 0 && (
-                      <span className="warn-badge" title={warnings.join('\n')}>
-                        {warnings.length}
-                      </span>
-                    )}
-                    {isStandby && <span className="stby">STBY</span>}
-                  </button>
-                  <div className="nudge">
-                    <button type="button" aria-label="Move cue up" disabled={!!show.locked || index === 0} onClick={() => send({ type: 'moveCue', cueId: cue.id, direction: 'up' })}>
-                      ↑
+                      {isStandby && <span className="stby">STBY</span>}
                     </button>
-                    <button
-                      type="button"
-                      aria-label="Move cue down"
-                      disabled={!!show.locked || !show || index === show.cues.length - 1}
-                      onClick={() => send({ type: 'moveCue', cueId: cue.id, direction: 'down' })}
-                    >
-                      ↓
-                    </button>
+                    <div className="nudge">
+                      <button
+                        type="button"
+                        aria-label="Move cue up"
+                        disabled={!show || !!show.locked || sameCueOrder(show.cues, moveCueIds(show.cues, moveIds, 'up'))}
+                        onClick={() => send({ type: 'moveCues', cueIds: moveIds, direction: 'up' })}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Move cue down"
+                        disabled={!show || !!show.locked || sameCueOrder(show.cues, moveCueIds(show.cues, moveIds, 'down'))}
+                        onClick={() => send({ type: 'moveCues', cueIds: moveIds, direction: 'down' })}
+                      >
+                        ↓
+                      </button>
+                    </div>
                   </div>
+                  {showActions && actionsOpen && (
+                    <ul className="cue-action-list">
+                      {cue.actions.map((action) => (
+                        <li key={action.id}>
+                          {nameOf(action.outputId)} · {actionSummary(action)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )
             })}
@@ -392,12 +644,18 @@ export function ControllerApp() {
               outputs={show.outputs}
               isStandby={selected.id === live?.standbyCueId}
               locked={!!show.locked}
-              warnings={cueWarnings(selected, show.outputs, live?.midiPorts ?? [])}
+              warnings={warningsFor(selected, show.cues, show.outputs, live?.midiPorts ?? [])}
               uploadingId={uploadingId}
+              selectedCount={picked.has(selected.id) ? picked.size : 1}
               onRename={(name) => send({ type: 'updateCue', cueId: selected.id, name })}
               onUpdate={(patch) => send({ type: 'updateCue', cueId: selected.id, ...patch })}
               onStandby={() => send({ type: 'setStandby', cueId: selected.id })}
-              onDelete={() => send({ type: 'deleteCue', cueId: selected.id })}
+              onUngroup={() => send({ type: 'ungroupCues', cueIds: [selected.id] })}
+              onDelete={() => {
+                const ids = picked.has(selected.id) && picked.size > 1 ? [...picked] : [selected.id]
+                if (ids.length === 1) send({ type: 'deleteCue', cueId: ids[0] })
+                else send({ type: 'deleteCues', cueIds: ids })
+              }}
               onAdd={(outputId, kind) => send({ type: 'addAction', cueId: selected.id, outputId, kind })}
               onPatch={(actionId, patch) => send({ type: 'updateAction', cueId: selected.id, actionId, patch })}
               onRemove={(actionId) => send({ type: 'removeAction', cueId: selected.id, actionId })}
@@ -441,7 +699,7 @@ export function ControllerApp() {
                   {kind === 'osc' && (
                     <>
                       <label className="field">
-                        <span>Host</span>
+                        <FieldLabel tip="The computer that receives this output's OSC messages.">Host</FieldLabel>
                         <HostField
                           value={output.host ?? '127.0.0.1'}
                           disabled={!!show.locked}
@@ -450,7 +708,7 @@ export function ControllerApp() {
                         />
                       </label>
                       <label className="field">
-                        <span>Port</span>
+                        <FieldLabel tip="The UDP port on that computer.">Port</FieldLabel>
                         <IntField
                           value={output.port ?? 8000}
                           min={1}
@@ -464,7 +722,7 @@ export function ControllerApp() {
                   )}
                   {kind === 'midi' && (
                     <label className="field">
-                      <span>Port on this server</span>
+                      <FieldLabel tip="The MIDI device on the show server that this output sends to when a cue fires.">Port on this server</FieldLabel>
                       <select
                         aria-label={`${output.name} MIDI port`}
                         value={output.midiPort ?? ''}
@@ -548,8 +806,8 @@ export function ControllerApp() {
           {loadingNames.length > 0 && <p className="warn-line">Loading: {loadingNames.join(', ')}</p>}
           {setupNames.length > 0 && <p className="warn-line">Not ready: {setupNames.join(', ')}</p>}
           {offlineNames.length > 0 && <p className="muted-line">Offline: {offlineNames.join(', ')}</p>}
-          {standby && show && cueWarnings(standby, show.outputs, live?.midiPorts ?? []).length > 0 && (
-            <p className="warn-line">{cueWarnings(standby, show.outputs, live?.midiPorts ?? []).join(' · ')}</p>
+          {standby && show && warningsFor(standby, show.cues, show.outputs, live?.midiPorts ?? []).length > 0 && (
+            <p className="warn-line">{warningsFor(standby, show.cues, show.outputs, live?.midiPorts ?? []).join(' · ')}</p>
           )}
           {fadingUntil !== null && fadingUntil > now + skew && <p className="warn-line">Fading out</p>}
           <p className="muted-line">Space fires · Esc fades, Esc again cuts · rev {live?.revision ?? 0}</p>
@@ -570,9 +828,11 @@ function CueInspector({
   locked,
   warnings,
   uploadingId,
+  selectedCount,
   onRename,
   onUpdate,
   onStandby,
+  onUngroup,
   onDelete,
   onAdd,
   onPatch,
@@ -587,6 +847,7 @@ function CueInspector({
   locked: boolean
   warnings: string[]
   uploadingId: string | null
+  selectedCount: number
   onRename: (name: string) => void
   onUpdate: (patch: {
     continue?: CueContinue
@@ -597,6 +858,7 @@ function CueInspector({
     followActionId?: string | null
   }) => void
   onStandby: () => void
+  onUngroup: () => void
   onDelete: () => void
   onAdd: (outputId: string, kind: MediaKind) => void
   onPatch: (actionId: string, patch: ActionPatch) => void
@@ -606,7 +868,11 @@ function CueInspector({
 }) {
   const [draftOutput, setDraftOutput] = useState(outputs[0]?.id ?? '')
   const [draftKind, setDraftKind] = useState<MediaKind>('image')
+  const [folded, setFolded] = useState<Set<string>>(new Set())
   const mode = followMode(cue)
+  const isGroupCue = cue.role === 'group'
+  const kids = childCues(cues, cue)
+  const numbers = cueNumbers(cues)
   const draftOutputDef = outputs.find((output) => output.id === draftOutput)
   const kindChoices = mediaKindsFor(outputKindOf(draftOutputDef ?? { kind: 'screen' }))
   const activeKind = kindChoices.includes(draftKind) ? draftKind : kindChoices[0]
@@ -636,13 +902,18 @@ function CueInspector({
   return (
     <div className="inspector-body">
       <div className="panel-head">
-        <h2>Cue</h2>
+        <h2>{isGroupCue ? 'Group' : 'Cue'}</h2>
         <div className="head-actions">
           <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
             Set standby
           </button>
+          {isGroupCue && (
+            <button type="button" className="text-btn" disabled={locked} onClick={onUngroup}>
+              Ungroup
+            </button>
+          )}
           <button type="button" className="text-btn danger" disabled={locked} onClick={onDelete}>
-            Delete cue
+            {selectedCount > 1 ? `Delete ${selectedCount}` : isGroupCue ? 'Delete group' : 'Delete cue'}
           </button>
         </div>
       </div>
@@ -657,43 +928,44 @@ function CueInspector({
           </div>
         )}
         <label className="field">
-          <span>Name</span>
+          <FieldLabel tip="The name shown in the cue list. GO does not read it.">Name</FieldLabel>
           <TextCommit value={cue.name} ariaLabel="Cue name" onCommit={onRename} />
         </label>
         <label className="field">
-          <span>Note</span>
+          <FieldLabel tip="A reminder under the cue name. GO ignores it.">Note</FieldLabel>
           <NoteField value={cue.note ?? ''} onCommit={(note) => onUpdate({ note })} />
         </label>
         <label className="field">
-          <span>Pre-wait</span>
+          <FieldLabel tip="GO is accepted at once. This cue's actions start after this many seconds.">Pre-wait</FieldLabel>
           <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
         </label>
         <label className="field">
-          <span>After this cue</span>
+          <FieldLabel tip="What happens after this cue fires: wait for GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick.">After this cue</FieldLabel>
           <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
             <option value="wait">Wait for GO</option>
             <option value="auto">Auto next</option>
-            <option value="follow">When media ends</option>
+            {!isGroupCue && <option value="follow">When media ends</option>}
+            {isGroupCue && mode === 'follow' && <option value="follow">When media ends</option>}
             <option value="loop">Loop to cue</option>
           </select>
         </label>
         {(mode === 'auto' || mode === 'loop') && (
           <label className="field">
-            <span>After</span>
+            <FieldLabel tip="How long after this cue starts before the next cue fires.">After</FieldLabel>
             <SecondsField ms={cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS} onCommit={(autoAfterMs) => onUpdate({ autoAfterMs })} />
           </label>
         )}
         {mode === 'loop' && (
           <label className="field">
-            <span>Loop to</span>
+            <FieldLabel tip="The cue that fires when this wait ends, instead of the next row.">Loop to</FieldLabel>
             <select
               aria-label="Loop to cue"
               value={cues.some((item) => item.id === cue.loopToCueId) ? cue.loopToCueId : cue.id}
               onChange={(event) => onUpdate({ loopToCueId: event.target.value })}
             >
-              {cues.map((item, index) => (
+              {cues.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {index + 1} {item.name}
+                  {numbers.get(item.id)} {item.name}
                 </option>
               ))}
             </select>
@@ -702,7 +974,7 @@ function CueInspector({
         {mode === 'follow' && (
           <>
             <label className="field">
-              <span>Follow</span>
+              <FieldLabel tip="The audio or video whose end starts the next cue.">Follow</FieldLabel>
               <select
                 aria-label="Follow action"
                 value={cue.actions.some((action) => action.id === cue.followActionId) ? cue.followActionId : ''}
@@ -719,27 +991,72 @@ function CueInspector({
               </select>
             </label>
             <label className="field">
-              <span>Then</span>
+              <FieldLabel tip="The cue that fires when that media ends. Next cue means the following row.">Then</FieldLabel>
               <select
                 aria-label="Cue after the media ends"
                 value={cue.loopToCueId ?? ''}
                 onChange={(event) => onUpdate({ loopToCueId: event.target.value || null })}
               >
                 <option value="">Next cue</option>
-                {cues.map((item, index) => (
+                {cues.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {index + 1} {item.name}
+                    {numbers.get(item.id)} {item.name}
                   </option>
                 ))}
               </select>
             </label>
           </>
         )}
-        <div className="actions">
-          {cue.actions.map((action) => (
+        {isGroupCue && (
+          <div className="group-note">
+            <p className="empty">GO fires every cue in this group at the same time, then moves past the group.</p>
+            {kids.length === 0 ? (
+              <p className="empty">This group is empty.</p>
+            ) : (
+              <ul className="group-members">
+                {kids.map((child) => (
+                  <li key={child.id}>
+                    {numbers.get(child.id)} {child.name}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {!isGroupCue && <div className="actions">
+          {cue.actions.map((action) => {
+            const outputName = outputs.find((output) => output.id === action.outputId)?.name ?? 'Output'
+            const closed = folded.has(action.id)
+            return (
             <article key={action.id} className="action">
+              <div className="action-head">
+                <button
+                  type="button"
+                  className="twist"
+                  aria-expanded={!closed}
+                  aria-label={closed ? 'Expand action' : 'Collapse action'}
+                  onClick={() =>
+                    setFolded((current) => {
+                      const next = new Set(current)
+                      if (next.has(action.id)) next.delete(action.id)
+                      else next.add(action.id)
+                      return next
+                    })
+                  }
+                >
+                  {closed ? '▸' : '▾'}
+                </button>
+                <span className="action-summary">
+                  {outputName} · {actionSummary(action)}
+                </span>
+                <button type="button" className="text-btn danger" onClick={() => onRemove(action.id)}>
+                  Remove
+                </button>
+              </div>
+              {!closed && (
+              <>
               <label className="field">
-                <span>Output</span>
+                <FieldLabel tip="The screen, OSC, or MIDI output this action targets when the cue fires.">Output</FieldLabel>
                 <select value={action.outputId} onChange={(event) => onPatch(action.id, { outputId: event.target.value })}>
                   {outputs.map((output) => {
                     const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
@@ -753,7 +1070,7 @@ function CueInspector({
               </label>
               {outputKindOf(outputs.find((output) => output.id === action.outputId) ?? { kind: 'screen' }) === 'screen' && (
                 <label className="field">
-                  <span>Media</span>
+                  <FieldLabel tip="What this action does on that output when the cue fires.">Media</FieldLabel>
                   <select value={action.kind} onChange={(event) => onPatch(action.id, { kind: event.target.value as MediaKind })}>
                     <option value="image">Image</option>
                     <option value="video">Video</option>
@@ -769,7 +1086,7 @@ function CueInspector({
               {action.kind === 'midi' && <MidiFields action={action} onPatch={(patch) => onPatch(action.id, patch)} />}
               {action.kind === 'webpage' && (
                 <label className="field">
-                  <span>Page URL</span>
+                  <FieldLabel tip="The web page that output opens when the cue fires.">Page URL</FieldLabel>
                   <TextCommit
                     value={action.src ?? ''}
                     ariaLabel="Page URL"
@@ -787,7 +1104,7 @@ function CueInspector({
               )}
               {(action.kind === 'image' || action.kind === 'video' || action.kind === 'audio') && (
                 <label className="field">
-                  <span>File</span>
+                  <FieldLabel tip="The image, video, or audio file that output plays when the cue fires.">File</FieldLabel>
                   <span className="file-btn">
                     {uploadingId === action.id ? 'Uploading…' : action.fileName || action.src || 'Choose file'}
                     <input
@@ -806,18 +1123,18 @@ function CueInspector({
               )}
               {action.kind === 'title' && (
                 <label className="field">
-                  <span>Title</span>
+                  <FieldLabel tip="The words drawn on that screen when the cue fires.">Title</FieldLabel>
                   <TextCommit value={action.titleText ?? ''} ariaLabel="Title text" onCommit={(titleText) => onPatch(action.id, { titleText })} />
                 </label>
               )}
               {action.kind === 'fade' && (
                 <>
                   <label className="field volume">
-                    <span>Level {Math.round((action.volume ?? 0) * 100)}</span>
+                    <FieldLabel tip="The level this fade reaches on that output when the cue fires, from 0 to 100.">Level {Math.round((action.volume ?? 0) * 100)}</FieldLabel>
                     <VolumeField value={action.volume ?? 0} onCommit={(volume) => onPatch(action.id, { volume })} />
                   </label>
                   <label className="field">
-                    <span>Duration</span>
+                    <FieldLabel tip="How long that fade takes to reach the level.">Duration</FieldLabel>
                     <SecondsField
                       ms={action.durationMs ?? DEFAULT_FADE_MS}
                       maxMs={MAX_FADE_MS}
@@ -838,7 +1155,7 @@ function CueInspector({
                     Loop
                   </label>
                   <label className="field volume">
-                    <span>Volume {Math.round((action.volume ?? 1) * 100)}</span>
+                    <FieldLabel tip="How loud this plays when the cue fires, from 0 to 100.">Volume {Math.round((action.volume ?? 1) * 100)}</FieldLabel>
                     <VolumeField value={action.volume ?? 1} onCommit={(volume) => onPatch(action.id, { volume })} />
                   </label>
                 </div>
@@ -848,7 +1165,7 @@ function CueInspector({
               )}
               {action.kind === 'blackout' && (
                 <label className="field">
-                  <span>Fade out</span>
+                  <FieldLabel tip="How long the screen takes to go black when this cue fires.">Fade out</FieldLabel>
                   <SecondsField
                     ms={action.fadeOutMs ?? 0}
                     maxMs={MAX_FADE_MS}
@@ -857,14 +1174,14 @@ function CueInspector({
                   />
                 </label>
               )}
-              <button type="button" className="text-btn danger" onClick={() => onRemove(action.id)}>
-                Remove action
-              </button>
+              </>
+              )}
             </article>
-          ))}
+            )
+          })}
           {cue.actions.length === 0 && <p className="empty">This cue changes nothing. GO still advances standby.</p>}
-        </div>
-        <form
+        </div>}
+        {!isGroupCue && <form
           className="add-action"
           onSubmit={(event) => {
             event.preventDefault()
@@ -892,9 +1209,42 @@ function CueInspector({
           <button type="submit" disabled={!draftOutput}>
             Add action
           </button>
-        </form>
+        </form>}
       </fieldset>
     </div>
+  )
+}
+
+function FieldLabel({ tip, children }: { tip: string; children: ReactNode }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const [place, setPlace] = useState<{ left: number; top: number; above: boolean } | null>(null)
+  function showTip() {
+    const rect = ref.current?.getBoundingClientRect()
+    if (!rect) return
+    const above = window.innerHeight - rect.bottom < 88 && rect.top > 88
+    setPlace({
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 280)),
+      top: above ? rect.top - 6 : rect.bottom + 6,
+      above,
+    })
+  }
+  return (
+    <span
+      ref={ref}
+      className="field-name"
+      tabIndex={0}
+      onMouseEnter={showTip}
+      onMouseLeave={() => setPlace(null)}
+      onFocus={showTip}
+      onBlur={() => setPlace(null)}
+    >
+      {children}
+      {place && (
+        <span className={`field-tip${place.above ? ' is-above' : ''}`} role="tooltip" style={{ left: place.left, top: place.top }}>
+          {tip}
+        </span>
+      )}
+    </span>
   )
 }
 
@@ -903,7 +1253,7 @@ function FadeTimes({ action, onPatch }: { action: CueAction; onPatch: (patch: Ac
   return (
     <div className="fade-times">
       <label className="field">
-        <span>Fade in</span>
+        <FieldLabel tip="How long this picture or sound takes to reach full level when the cue fires.">Fade in</FieldLabel>
         <SecondsField
           ms={action.fadeInMs ?? 0}
           maxMs={MAX_FADE_MS}
@@ -912,7 +1262,7 @@ function FadeTimes({ action, onPatch }: { action: CueAction; onPatch: (patch: Ac
         />
       </label>
       <label className="field">
-        <span>Fade out</span>
+        <FieldLabel tip="How long this picture or sound takes to leave when a later cue replaces it. Esc uses the longest of these.">Fade out</FieldLabel>
         <SecondsField
           ms={action.fadeOutMs ?? 0}
           maxMs={MAX_FADE_MS}
@@ -1054,7 +1404,7 @@ function OscFields({
   return (
     <>
       <label className="field">
-        <span>Address</span>
+        <FieldLabel tip="The OSC address sent to this output when the cue fires.">Address</FieldLabel>
         <AddressField
           value={action.oscAddress ?? '/cue'}
           onCommit={(oscAddress) => onPatch({ oscAddress })}
@@ -1062,7 +1412,7 @@ function OscFields({
         />
       </label>
       <div className="osc-args">
-        <span className="field-label">Arguments</span>
+        <FieldLabel tip="The values sent with that OSC address.">Arguments</FieldLabel>
         {args.map((arg, index) => (
           <OscArgRow
             key={`${index}-${arg.type}`}
@@ -1136,7 +1486,7 @@ function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: A
   return (
     <>
       <label className="field">
-        <span>Message</span>
+        <FieldLabel tip="The kind of MIDI message sent when the cue fires.">Message</FieldLabel>
         <select
           aria-label="MIDI message"
           value={message}
@@ -1149,7 +1499,7 @@ function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: A
         </select>
       </label>
       <label className="field">
-        <span>Channel</span>
+        <FieldLabel tip="The MIDI channel this message uses, from 1 to 16.">Channel</FieldLabel>
         <IntField
           value={action.midiChannel ?? 1}
           min={1}
@@ -1159,7 +1509,7 @@ function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: A
         />
       </label>
       <label className="field">
-        <span>{data1Label}</span>
+        <FieldLabel tip={data1Label === 'Controller' ? 'The controller number sent with this control change.' : data1Label === 'Program' ? 'The program number sent when the cue fires.' : 'The note number sent when the cue fires.'}>{data1Label}</FieldLabel>
         <IntField
           value={action.midiData1 ?? 60}
           min={0}
@@ -1170,7 +1520,7 @@ function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: A
       </label>
       {message !== 'program' && (
         <label className="field">
-          <span>{data2Label}</span>
+          <FieldLabel tip={data2Label === 'Value' ? 'The control value sent when the cue fires, from 0 to 127.' : 'How hard the note is played, from 0 to 127.'}>{data2Label}</FieldLabel>
           <IntField
             value={action.midiData2 ?? 127}
             min={0}

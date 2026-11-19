@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
+import { deleteCueIds, groupCueIds, moveCueIds, pasteCueList, ungroupCueIds } from '../shared/cue-list'
 import {
   cueWarnings,
   layerFadeMs,
@@ -12,6 +13,7 @@ import {
   parseServerMessage,
   reduceLook,
   type ClientMessage,
+  type Cue,
   type CueAction,
   type ServerMessage,
 } from '../shared/protocol'
@@ -63,6 +65,35 @@ function checkLookFolding(): void {
   assert.ok(missing.some((warning) => warning.includes('missing a file')))
   assert.ok(missing.some((warning) => warning.includes('Follow')))
   console.log('look folding ok')
+}
+
+function plain(id: string, name = id): Cue {
+  return { id, name, continue: 'manual', actions: [{ id: `${id}-a`, outputId: 'stage-left', kind: 'blackout' }] }
+}
+
+function checkCueList(): void {
+  const grouped = groupCueIds([plain('a', 'One'), plain('b', 'Two'), plain('c', 'Three')], ['a', 'c'], 'g')
+  assert.ok(grouped)
+  assert.deepEqual(grouped?.map((cue) => cue.id), ['g', 'a', 'c', 'b'])
+  assert.equal(grouped?.find((cue) => cue.id === 'a')?.parentId, 'g')
+  assert.equal(grouped?.find((cue) => cue.id === 'g')?.role, 'group')
+  const moved = moveCueIds(grouped ?? [], ['g'], 'down')
+  assert.deepEqual(moved.map((cue) => cue.id), ['b', 'g', 'a', 'c'])
+  const childMoved = moveCueIds(moved, ['c'], 'up')
+  assert.deepEqual(
+    childMoved.filter((cue) => cue.parentId === 'g').map((cue) => cue.id),
+    ['c', 'a'],
+  )
+  const pasted = pasteCueList(childMoved, 'b', [plain('a', 'One')], () => 'new')
+  assert.equal(pasted.ids.length, 1)
+  assert.notEqual(pasted.ids[0], 'a')
+  assert.equal(pasted.cues.find((cue) => cue.id === pasted.ids[0])?.actions[0]?.kind, 'blackout')
+  const ungrouped = ungroupCueIds(pasted.cues, ['g'])
+  assert.equal(ungrouped.some((cue) => cue.role === 'group'), false)
+  assert.equal(ungrouped.some((cue) => cue.parentId), false)
+  const removed = deleteCueIds(grouped ?? [], ['g'])
+  assert.deepEqual(removed.map((cue) => cue.id), ['b'])
+  console.log('cue list edit helpers ok')
 }
 
 function checkPackets(): void {
@@ -186,6 +217,7 @@ function listenUdp(): Promise<{ port: number; socket: dgram.Socket; next: () => 
 async function main(): Promise<void> {
   checkLookFolding()
   checkPackets()
+  checkCueList()
   const dir = await mkdtemp(path.join(tmpdir(), 'synclab-'))
   let server: RunningServer | null = null
   const peers: Peer[] = []
@@ -602,6 +634,49 @@ async function main(): Promise<void> {
     await left.until('second esc cuts', () => left.since('panic').length === 1)
     await ctl.until('fade cleared the look', () => ctl.latestState()?.live.looks['stage-left'] === null && ctl.latestState()?.live.fadingUntil === null)
     console.log('esc fade then cut ok')
+
+    const leftCue = await addCueId()
+    const rightCue = await addCueId()
+    ctl.send({ type: 'addAction', cueId: leftCue, outputId: 'stage-left', kind: 'blackout' })
+    ctl.send({ type: 'addAction', cueId: rightCue, outputId: 'stage-right', kind: 'blackout' })
+    await ctl.until(
+      'group actions ready',
+      () =>
+        (ctl.latestState()?.show.cues.find((cue) => cue.id === leftCue)?.actions.length ?? 0) > 0 &&
+        (ctl.latestState()?.show.cues.find((cue) => cue.id === rightCue)?.actions.length ?? 0) > 0,
+    )
+    ctl.send({ type: 'groupCues', cueIds: [leftCue, rightCue] })
+    await ctl.until('cues grouped', () => {
+      const cues = ctl.latestState()?.show.cues ?? []
+      const group = cues.find((cue) => cue.role === 'group' && cues.some((child) => child.parentId === cue.id && child.id === leftCue))
+      if (!group) return false
+      const index = cues.findIndex((cue) => cue.id === group.id)
+      return cues[index + 1]?.id === leftCue && cues[index + 2]?.id === rightCue
+    })
+    const group = ctl.latestState()?.show.cues.find((cue) => cue.role === 'group' && ctl.latestState()?.show.cues.some((child) => child.parentId === cue.id && child.id === leftCue))
+    if (!group) throw new Error('missing group')
+    ctl.send({ type: 'setStandby', cueId: group.id })
+    await ctl.until('group standby', () => ctl.latestState()?.live.standbyCueId === group.id)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'go', cueId: group.id })
+    await left.until('group fired left', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === group.id))
+    await right.until('group fired right', () => right.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === group.id))
+    await ctl.until('group advanced past itself', () => ctl.latestState()?.live.standbyCueId !== group.id && ctl.latestState()?.live.standbyCueId !== leftCue && ctl.latestState()?.live.standbyCueId !== rightCue)
+    const beforePaste = new Set(ctl.latestState()?.show.cues.map((cue) => cue.id))
+    const snapshot = (ctl.latestState()?.show.cues ?? []).filter((cue) => cue.id === group.id || cue.parentId === group.id)
+    ctl.send({ type: 'pasteCues', afterCueId: group.id, cues: snapshot })
+    await ctl.until('group pasted', () => (ctl.latestState()?.show.cues.length ?? 0) > beforePaste.size)
+    const pasted = (ctl.latestState()?.show.cues ?? []).filter((cue) => !beforePaste.has(cue.id))
+    assert.equal(pasted.filter((cue) => cue.role === 'group').length, 1)
+    assert.equal(pasted.filter((cue) => cue.parentId).length, 2)
+    assert.ok(pasted.some((cue) => cue.actions.some((action) => action.kind === 'blackout')))
+    ctl.send({ type: 'ungroupCues', cueIds: [group.id] })
+    await ctl.until('group removed', () => !ctl.latestState()?.show.cues.some((cue) => cue.id === group.id))
+    assert.equal(ctl.latestState()?.show.cues.find((cue) => cue.id === leftCue)?.parentId, undefined)
+    ctl.send({ type: 'deleteCues', cueIds: [leftCue, rightCue] })
+    await ctl.until('selection deleted', () => !ctl.latestState()?.show.cues.some((cue) => cue.id === leftCue || cue.id === rightCue))
+    console.log('group, paste, and multi-delete ok')
 
     const beforeLock = ctl.latestState()?.show.cues.length ?? 0
     ctl.send({ type: 'setLocked', locked: true })

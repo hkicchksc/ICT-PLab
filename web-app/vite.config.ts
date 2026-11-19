@@ -15,12 +15,12 @@ export default defineConfig({
   },
   server: {
     host: '0.0.0.0',
-    port: 5173,
+    port: 5178,
     proxy: {
-      '/api': 'http://127.0.0.1:8787',
-      '/media': 'http://127.0.0.1:8787',
+      '/api': 'http://127.0.0.1:8788',
+      '/media': 'http://127.0.0.1:8788',
       '/ws': {
-        target: 'ws://127.0.0.1:8787',
+        target: 'ws://127.0.0.1:8788',
         ws: true,
       },
     },

@@ -158,7 +158,7 @@ function invokedDirectly(): boolean {
 
 if (invokedDirectly()) {
   const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(rootDir, 'data')
-  const port = Number(process.env.PORT ?? 8787)
+  const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? '0.0.0.0'
   startServer({ port, host, dataDir })
     .then((running) => {
@@ -166,7 +166,7 @@ if (invokedDirectly()) {
       const hosts = lanHosts()
       if (hosts.length === 0) console.log(`  http://127.0.0.1:${running.port}`)
       for (const item of hosts) console.log(`  http://${item}:${running.port}`)
-      console.log('During development, open the controller on the Vite port (5173).')
+      console.log('During development, open the controller on the Vite port (5178).')
     })
     .catch((err: unknown) => {
       console.error(err)

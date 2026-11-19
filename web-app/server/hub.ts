@@ -25,9 +25,17 @@ import {
   type ServerMessage,
   type ShowFile,
 } from '../shared/protocol'
+import {
+  deleteCueIds,
+  groupCueIds,
+  moveCueIds,
+  pasteCueList,
+  standbyAfterDelete,
+  ungroupCueIds,
+} from '../shared/cue-list'
 import { MidiBus } from './midi'
 import { OscSender } from './osc'
-import type { ShowStore } from './store'
+import { readCueList, type ShowStore } from './store'
 
 const EDIT_TYPES = new Set<ClientMessage['type']>([
   'renameShow',
@@ -38,7 +46,12 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
   'addCue',
   'updateCue',
   'deleteCue',
+  'deleteCues',
   'moveCue',
+  'moveCues',
+  'groupCues',
+  'ungroupCues',
+  'pasteCues',
   'addAction',
   'updateAction',
   'removeAction',
@@ -200,10 +213,25 @@ export class Hub {
         this.updateCue(conn, msg)
         return
       case 'deleteCue':
-        this.deleteCue(msg.cueId)
+        this.deleteCues([msg.cueId])
+        return
+      case 'deleteCues':
+        this.deleteCues(msg.cueIds)
         return
       case 'moveCue':
-        this.moveCue(msg.cueId, msg.direction)
+        this.moveCues([msg.cueId], msg.direction)
+        return
+      case 'moveCues':
+        this.moveCues(msg.cueIds, msg.direction)
+        return
+      case 'groupCues':
+        this.groupCues(msg.cueIds)
+        return
+      case 'ungroupCues':
+        this.ungroupCues(msg.cueIds)
+        return
+      case 'pasteCues':
+        this.pasteCues(msg.afterCueId, msg.cues)
         return
       case 'addAction':
         this.addAction(msg.cueId, msg.outputId, msg.kind)
@@ -256,7 +284,8 @@ export class Hub {
     const cue = this.data.cues[index]
     const goAt = scheduledGoAt ?? Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
     const groups = new Map<string, CueAction[]>()
-    for (const action of cue.actions) {
+    const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
+    for (const source of sources) for (const action of source.actions) {
       const output = this.data.outputs.find((item) => item.id === action.outputId)
       if (!output || !mediaKindsFor(outputKindOf(output)).includes(action.kind)) continue
       const list = groups.get(action.outputId) ?? []
@@ -392,19 +421,53 @@ export class Hub {
     this.commit({ arm: !hadStandby })
   }
 
-  private deleteCue(cueId: string): void {
-    const index = this.data.cues.findIndex((cue) => cue.id === cueId)
-    if (index < 0) return
-    const cancelFollow = this.data.standbyCueId === cueId || this.pendingAuto?.cueId === cueId
-    this.data.cues.splice(index, 1)
+  private deleteCues(ids: string[]): void {
+    if (!this.data.cues.some((cue) => ids.includes(cue.id))) return
+    const drop = new Set(ids)
     for (const cue of this.data.cues) {
-      if (cue.loopToCueId === cueId) delete cue.loopToCueId
+      if (cue.role === 'group' && drop.has(cue.id)) {
+        for (const child of this.data.cues) if (child.parentId === cue.id) drop.add(child.id)
+      }
     }
-    if (this.data.standbyCueId === cueId) {
-      this.data.standbyCueId = this.data.cues[index]?.id ?? this.data.cues[index - 1]?.id ?? null
+    const cancelFollow =
+      (!!this.data.standbyCueId && drop.has(this.data.standbyCueId)) || (!!this.pendingAuto && drop.has(this.pendingAuto.cueId))
+    const standby = standbyAfterDelete(this.data.cues, [...drop], this.data.standbyCueId)
+    this.data.cues = deleteCueIds(this.data.cues, [...drop])
+    if (!this.data.standbyCueId || drop.has(this.data.standbyCueId) || !this.data.cues.some((cue) => cue.id === this.data.standbyCueId)) {
+      this.data.standbyCueId = standby && this.data.cues.some((cue) => cue.id === standby) ? standby : (this.data.cues[0]?.id ?? null)
     }
     if (cancelFollow) this.clearAuto()
     this.commit({ arm: true })
+  }
+
+  private groupCues(ids: string[]): void {
+    const groupId = randomUUID()
+    const removedGroups = new Set(ids.filter((id) => this.cue(id)?.role === 'group'))
+    const next = groupCueIds(this.data.cues, ids, groupId)
+    if (!next) return
+    if (this.data.standbyCueId && removedGroups.has(this.data.standbyCueId)) this.data.standbyCueId = groupId
+    this.data.cues = next
+    this.commit()
+  }
+
+  private ungroupCues(ids: string[]): void {
+    const groups = ids.filter((id) => this.cue(id)?.role === 'group')
+    if (groups.length === 0) return
+    let standby = this.data.standbyCueId
+    if (standby && groups.includes(standby)) standby = this.data.cues.find((cue) => cue.parentId === standby)?.id ?? null
+    this.data.cues = ungroupCueIds(this.data.cues, groups)
+    if (standby && this.data.cues.some((cue) => cue.id === standby)) this.data.standbyCueId = standby
+    else if (!this.data.cues.some((cue) => cue.id === this.data.standbyCueId)) this.data.standbyCueId = this.data.cues[0]?.id ?? null
+    this.commit({ arm: true })
+  }
+
+  private pasteCues(afterCueId: string | null, cues: Cue[]): void {
+    const incoming = readCueList(cues, this.data.outputs)
+    if (incoming.length === 0) return
+    const next = pasteCueList(this.data.cues, afterCueId, incoming, () => randomUUID())
+    if (next.ids.length === 0) return
+    this.data.cues = next.cues
+    this.commit()
   }
 
   private updateCue(conn: Conn, msg: Extract<ClientMessage, { type: 'updateCue' }>): void {
@@ -432,15 +495,17 @@ export class Hub {
     else if (typeof msg.loopToCueId === 'string' && this.data.cues.some((item) => item.id === msg.loopToCueId)) {
       cue.loopToCueId = msg.loopToCueId
     }
+    if (typeof msg.collapsed === 'boolean') {
+      if (msg.collapsed) cue.collapsed = true
+      else delete cue.collapsed
+    }
     this.commit()
   }
 
-  private moveCue(cueId: string, direction: 'up' | 'down'): void {
-    const index = this.data.cues.findIndex((cue) => cue.id === cueId)
-    const swap = direction === 'up' ? index - 1 : index + 1
-    if (index < 0 || swap < 0 || swap >= this.data.cues.length) return
-    const [cue] = this.data.cues.splice(index, 1)
-    this.data.cues.splice(swap, 0, cue)
+  private moveCues(ids: string[], direction: 'up' | 'down'): void {
+    const next = moveCueIds(this.data.cues, ids, direction)
+    if (next.every((cue, index) => cue.id === this.data.cues[index]?.id)) return
+    this.data.cues = next
     this.commit()
   }
 
@@ -484,7 +549,7 @@ export class Hub {
   private addAction(cueId: string, outputId: string, kind: CueAction['kind']): void {
     const cue = this.cue(cueId)
     const output = this.data.outputs.find((item) => item.id === outputId)
-    if (!cue || !output || !mediaKindsFor(outputKindOf(output)).includes(kind)) return
+    if (!cue || cue.role === 'group' || !output || !mediaKindsFor(outputKindOf(output)).includes(kind)) return
     const action: CueAction = { id: randomUUID(), outputId, kind }
     this.applyKindDefaults(action)
     cue.actions.push(action)
@@ -664,6 +729,11 @@ export class Hub {
       const target = this.cue(cue.loopToCueId)
       if (target) return target.id
     }
+    if (cue.role === 'group') {
+      let next = index + 1
+      while (this.data.cues[next]?.parentId === cue.id) next += 1
+      return this.data.cues[next]?.id ?? null
+    }
     return this.data.cues[index + 1]?.id ?? null
   }
 
@@ -698,7 +768,10 @@ export class Hub {
 
   private actionsFor(outputId: string, cueId: string | null): CueAction[] {
     if (!cueId) return []
-    return this.cue(cueId)?.actions.filter((action) => action.outputId === outputId) ?? []
+    const cue = this.cue(cueId)
+    if (!cue) return []
+    const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
+    return sources.flatMap((item) => item.actions.filter((action) => action.outputId === outputId))
   }
 
   private armStatus(conn: Conn, msg: Extract<ClientMessage, { type: 'armStatus' }>): void {

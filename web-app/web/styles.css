@@ -97,12 +97,43 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 .panel-head, .head-actions { justify-content: space-between; }
 .panel-head { padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .cue-scroll, .inspector-scroll, .output-scroll { min-height: 0; overflow: auto; }
+.cue-scroll { flex: 1; }
+.cue-tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.cues { user-select: none; }
 .inspector-body { min-height: 0; display: flex; flex-direction: column; height: 100%; }
 .inspector-scroll, .output-scroll { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 
 .cue-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); }
-.cue-row.is-selected { background: var(--panel-2); }
+.cue-block.is-child .cue-row { padding-left: 16px; }
+.cue-row.is-selected { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--text); }
 .cue-row.is-standby { background: var(--amber-dim); box-shadow: inset 3px 0 0 var(--amber); }
+.cue-row.is-selected.is-standby { box-shadow: inset 3px 0 0 var(--amber), inset 0 0 0 1px var(--amber); }
+.cue-row.is-group .cue-name { font-weight: 650; }
+.twist, .twist-spacer { width: 22px; flex: none; }
+.twist { background: transparent; border: 0; border-right: 1px solid var(--line); color: var(--muted); }
+.cue-action-list { margin: 0; padding: 4px 12px 8px 46px; list-style: none; color: var(--muted); font-size: 12px; }
+.cue-block.is-child .cue-action-list { padding-left: 62px; }
+.cue-action-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-head { display: flex; align-items: center; gap: 8px; }
+.action-head .twist { width: 18px; border: 0; }
+.action-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.group-members { margin: 0; padding-left: 18px; color: var(--muted); }
+.field-name { align-self: flex-start; width: fit-content; cursor: help; }
+.field-name:focus-visible { color: var(--text); outline: 1px solid var(--line); outline-offset: 2px; }
+.field-tip {
+  position: fixed;
+  z-index: 40;
+  max-width: 260px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #1c2430;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.field-tip.is-above { transform: translateY(-100%); }
 .cue-main {
   flex: 1;
   display: flex;
@@ -115,7 +146,8 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
   text-align: left;
 }
 .num {
-  width: 1.6em;
+  width: auto;
+  min-width: 1.6em;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   color: var(--muted);
 }
@@ -163,7 +195,7 @@ textarea.note {
 .empty { color: var(--muted); margin: 8px 0; }
 
 .field { display: flex; flex-direction: column; gap: 6px; }
-.field > span, .check { color: var(--muted); font-size: 12px; }
+.field > span, .field-name, .check { color: var(--muted); font-size: 12px; }
 .field input, .field select, .add-action select, .add-output input, .add-output select, .arg-row input, .arg-row select, .lan-url {
   width: 100%;
   background: #0c1014;
