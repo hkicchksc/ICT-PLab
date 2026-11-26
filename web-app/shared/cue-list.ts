@@ -275,6 +275,38 @@ export function pasteCueList(
   return { cues: normalizeCueList(next), ids: block.map((cue) => cue.id) }
 }
 
+/** Cue numbers as the controller prints them. Children are `1.1`, `1.2`. */
+export function cueNumbers(cues: Cue[]): Map<string, string> {
+  const map = new Map<string, string>()
+  let top = 0
+  const counts = new Map<string, number>()
+  for (const cue of cues) {
+    if (cue.parentId) {
+      const count = (counts.get(cue.parentId) ?? 0) + 1
+      counts.set(cue.parentId, count)
+      map.set(cue.id, `${map.get(cue.parentId) ?? '?'}.${count}`)
+      continue
+    }
+    top += 1
+    map.set(cue.id, String(top))
+  }
+  return map
+}
+
+/** Match a cue id, its printed number, or its name. Name match ignores case. */
+export function cueByOscToken(cues: Cue[], token: string): Cue | null {
+  const text = token.trim()
+  if (!text) return null
+  const byId = cues.find((cue) => cue.id === text)
+  if (byId) return byId
+  const numbers = cueNumbers(cues)
+  for (const cue of cues) {
+    if (numbers.get(cue.id) === text) return cue
+  }
+  const lower = text.toLowerCase()
+  return cues.find((cue) => cue.name.toLowerCase() === lower) ?? null
+}
+
 function copyAction(action: CueAction): CueAction {
   return { ...action, oscArgs: action.oscArgs?.map((arg) => ({ ...arg })) }
 }

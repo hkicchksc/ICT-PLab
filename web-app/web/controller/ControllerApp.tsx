@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { groupMembers, moveCueIds } from '@shared/cue-list'
+import { cueNumbers, groupMembers, moveCueIds } from '@shared/cue-list'
 import {
   DEFAULT_AUTO_AFTER_MS,
   DEFAULT_FADE_MS,
@@ -8,6 +8,7 @@ import {
   actionSummary,
   clampFadeMs,
   cueWarnings,
+  isCueTriggerAddress,
   isOscAddress,
   isOscHost,
   isSafeSrc,
@@ -90,23 +91,6 @@ function followMark(cue: Cue, cues: Cue[]): string | null {
   return `Loop → ${targetName} · ${after}`
 }
 
-function cueNumbers(cues: Cue[]): Map<string, string> {
-  const map = new Map<string, string>()
-  let top = 0
-  const counts = new Map<string, number>()
-  for (const cue of cues) {
-    if (cue.parentId) {
-      const count = (counts.get(cue.parentId) ?? 0) + 1
-      counts.set(cue.parentId, count)
-      map.set(cue.id, `${map.get(cue.parentId) ?? '?'}.${count}`)
-      continue
-    }
-    top += 1
-    map.set(cue.id, String(top))
-  }
-  return map
-}
-
 function childCues(cues: Cue[], cue: Cue): Cue[] {
   return cue.role === 'group' ? cues.filter((item) => item.parentId === cue.id) : []
 }
@@ -117,8 +101,13 @@ function actionsOf(cues: Cue[], cue: Cue): CueAction[] {
 }
 
 function warningsFor(cue: Cue, cues: Cue[], outputs: ShowFile['outputs'], midiPorts: string[]): string[] {
-  if (cue.role !== 'group') return cueWarnings(cue, outputs, midiPorts)
-  return childCues(cues, cue).flatMap((item) => cueWarnings(item, outputs, midiPorts))
+  const warnings = cue.role === 'group'
+    ? childCues(cues, cue).flatMap((item) => cueWarnings(item, outputs, midiPorts))
+    : cueWarnings(cue, outputs, midiPorts)
+  if (cue.oscTrigger && cues.some((item) => item.id !== cue.id && item.oscTrigger === cue.oscTrigger)) {
+    warnings.push('Another cue uses this OSC trigger')
+  }
+  return warnings
 }
 
 function sameCueOrder(cues: Cue[], next: Cue[]): boolean {
@@ -484,6 +473,11 @@ export function ControllerApp() {
           {error && <span className="err">{error}</span>}
           <span className={status === 'open' ? 'dot on' : 'dot off'} />
           <span className="conn-label">{status === 'open' ? 'Live' : status === 'closed' ? 'Reconnecting' : 'Connecting'}</span>
+          {live && (
+            <span className="who" title={live.oscListen > 0 ? '/synclab/go fires the standby cue. A cue number, id, or name on /synclab/cue fires that cue.' : 'The OSC listener is not bound.'}>
+              {live.oscListen > 0 ? `OSC ${live.oscListen}` : 'OSC off'}
+            </span>
+          )}
           {live?.controllers.map((controller) => (
             <span className="who" key={controller.id}>
               {controller.name}
@@ -586,6 +580,7 @@ export function ControllerApp() {
                       <span className="cue-text">
                         <span className="cue-name">{cue.name}</span>
                         {cue.note && <span className="cue-note">{cue.note}</span>}
+                        {cue.oscTrigger && <span className="cue-follow">{cue.oscTrigger}</span>}
                         {(mark || groupLine || remain !== null || followWait) && (
                           <span className="cue-follow">
                             {mark || groupLine}
@@ -647,6 +642,7 @@ export function ControllerApp() {
               warnings={warningsFor(selected, show.cues, show.outputs, live?.midiPorts ?? [])}
               uploadingId={uploadingId}
               selectedCount={picked.has(selected.id) ? picked.size : 1}
+              oscListen={live?.oscListen ?? 0}
               onRename={(name) => send({ type: 'updateCue', cueId: selected.id, name })}
               onUpdate={(patch) => send({ type: 'updateCue', cueId: selected.id, ...patch })}
               onStandby={() => send({ type: 'setStandby', cueId: selected.id })}
@@ -829,6 +825,7 @@ function CueInspector({
   warnings,
   uploadingId,
   selectedCount,
+  oscListen,
   onRename,
   onUpdate,
   onStandby,
@@ -848,6 +845,7 @@ function CueInspector({
   warnings: string[]
   uploadingId: string | null
   selectedCount: number
+  oscListen: number
   onRename: (name: string) => void
   onUpdate: (patch: {
     continue?: CueContinue
@@ -856,6 +854,7 @@ function CueInspector({
     note?: string
     preWaitMs?: number
     followActionId?: string | null
+    oscTrigger?: string | null
   }) => void
   onStandby: () => void
   onUngroup: () => void
@@ -938,6 +937,22 @@ function CueInspector({
         <label className="field">
           <FieldLabel tip="GO is accepted at once. This cue's actions start after this many seconds.">Pre-wait</FieldLabel>
           <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
+        </label>
+        <label className="field">
+          <FieldLabel tip="A message to this address fires this cue, even when another cue is on standby. The show server is the listener. /synclab/go still fires standby.">
+            OSC trigger
+          </FieldLabel>
+          <AddressField
+            allowEmpty
+            label="OSC trigger"
+            value={cue.oscTrigger ?? ''}
+            onCommit={(oscTrigger) => onUpdate({ oscTrigger: oscTrigger || null })}
+            onError={onError}
+          />
+          <span className="hint">
+            {oscListen > 0 ? `UDP ${oscListen} · ` : ''}
+            /synclab/cue/{numbers.get(cue.id)}/go
+          </span>
         </label>
         <label className="field">
           <FieldLabel tip="What happens after this cue fires: wait for GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick.">After this cue</FieldLabel>
@@ -1666,10 +1681,14 @@ function AddressField({
   value,
   onCommit,
   onError,
+  allowEmpty = false,
+  label = 'OSC address',
 }: {
   value: string
   onCommit: (address: string) => void
   onError: (message: string) => void
+  allowEmpty?: boolean
+  label?: string
 }) {
   const [draft, setDraft] = useState(value)
   const focused = useRef(false)
@@ -1679,7 +1698,7 @@ function AddressField({
   return (
     <input
       className="mono"
-      aria-label="OSC address"
+      aria-label={label}
       spellCheck={false}
       value={draft}
       onFocus={() => {
@@ -1688,9 +1707,22 @@ function AddressField({
       onChange={(event) => setDraft(event.target.value)}
       onBlur={() => {
         focused.current = false
-        const next = draft.trim()
-        if (!next || next === value) {
+        const trimmed = draft.trim()
+        const next = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed
+        if (!next) {
+          if (allowEmpty && value) onCommit('')
+          else setDraft(value)
+          return
+        }
+        if (next === value) {
           setDraft(value)
+          return
+        }
+        if (allowEmpty) {
+          if (!isCueTriggerAddress(next)) {
+            setDraft(value)
+            onError(isOscAddress(next) ? 'That address is a show command. Pick another one.' : 'OSC address starts with / and has no spaces')
+          } else onCommit(next)
           return
         }
         if (!isOscAddress(next)) {

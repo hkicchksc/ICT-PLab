@@ -7,6 +7,7 @@ import {
   clampMidiByte,
   clampMidiChannel,
   clipText,
+  isCueTriggerAddress,
   isMediaKind,
   isMidiMessage,
   isOscAddress,
@@ -166,6 +167,10 @@ function readCue(value: unknown, outputs: OutputDef[]): Cue | null {
     cue.parentId = value.parentId.trim()
   }
   if (value.collapsed === true) cue.collapsed = true
+  if (typeof value.oscTrigger === 'string') {
+    const address = value.oscTrigger.trim().replace(/\/+$/, '')
+    if (isCueTriggerAddress(address)) cue.oscTrigger = address
+  }
   return cue
 }
 

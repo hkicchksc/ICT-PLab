@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import express from 'express'
 import multer from 'multer'
 import { WebSocketServer } from 'ws'
+import { isUdpPort } from '../shared/protocol'
 import { Hub } from './hub'
 import { ShowStore } from './store'
 
@@ -20,7 +21,20 @@ const MEDIA_EXT = new Set([
 
 export interface RunningServer {
   port: number
+  /** UDP port that fires cues. 0 means the listener is not bound. */
+  oscListen: number
   close(): Promise<void>
+}
+
+/** `0` in the environment turns the listener off. An omitted value is 9040. An explicit `0` asks the OS for a port. */
+export function oscListenPort(explicit?: number): number | null {
+  if (explicit === 0) return 0
+  if (explicit !== undefined) return isUdpPort(explicit) ? explicit : null
+  const raw = process.env.OSC_LISTEN
+  if (raw !== undefined && raw.trim() === '0') return null
+  if (raw === undefined || raw.trim() === '') return 9040
+  const port = Number(raw)
+  return isUdpPort(port) ? port : 9040
 }
 
 const VIRTUAL_IFACE = /vethernet|virtual|hyper-v|wsl|docker|vmware|virtualbox|bluetooth|loopback|tailscale|zerotier/i
@@ -39,12 +53,13 @@ export function lanHosts(): string[] {
   return [...preferred, ...other]
 }
 
-export async function startServer(options: { port: number; host: string; dataDir: string }): Promise<RunningServer> {
+export async function startServer(options: { port: number; host: string; dataDir: string; oscListen?: number }): Promise<RunningServer> {
   const dataDir = options.dataDir
   const mediaDir = path.join(dataDir, 'media')
   fs.mkdirSync(mediaDir, { recursive: true })
   const store = new ShowStore(path.join(dataDir, 'show.json'))
   const hub = new Hub(store)
+  const oscListen = await hub.openOsc(oscListenPort(options.oscListen))
 
   const upload = multer({
     storage: multer.diskStorage({
@@ -139,6 +154,7 @@ export async function startServer(options: { port: number; host: string; dataDir
   const port = typeof address === 'object' && address ? address.port : options.port
   return {
     port,
+    oscListen,
     async close() {
       hub.dispose()
       for (const client of wss.clients) client.terminate()

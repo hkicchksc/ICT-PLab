@@ -4,6 +4,7 @@ import {
   GO_LEAD_MS,
   actionSummary,
   followMaster,
+  isCueTriggerAddress,
   isOscAddress,
   mediaKindsFor,
   midiBytes,
@@ -26,6 +27,7 @@ import {
   type ShowFile,
 } from '../shared/protocol'
 import {
+  cueByOscToken,
   deleteCueIds,
   groupCueIds,
   moveCueIds,
@@ -34,7 +36,7 @@ import {
   ungroupCueIds,
 } from '../shared/cue-list'
 import { MidiBus } from './midi'
-import { OscSender } from './osc'
+import { acceptOscPress, OscListener, OscSender, type OscInArg } from './osc'
 import { readCueList, type ShowStore } from './store'
 
 const EDIT_TYPES = new Set<ClientMessage['type']>([
@@ -82,6 +84,9 @@ export class Hub {
   private readonly deviceTimers = new Set<ReturnType<typeof setTimeout>>()
   private readonly sent = new Map<string, string>()
   private readonly osc = new OscSender()
+  private readonly oscIn = new OscListener((address, args) => this.onOsc(address, args))
+  private readonly oscGap = new Map<string, number>()
+  private readonly oscHeld = new Map<string, boolean>()
   private readonly midi = new MidiBus()
   private midiPorts: string[] = []
   private midiWatch: ReturnType<typeof setInterval> | null = null
@@ -106,7 +111,15 @@ export class Hub {
     if (this.midiWatch) clearInterval(this.midiWatch)
     this.midiWatch = null
     this.osc.close()
+    this.oscIn.close()
     this.midi.closeAll()
+  }
+
+  /** Bind the cue-trigger listener. `null` leaves it off. `0` asks the OS for a port. */
+  async openOsc(port: number | null): Promise<number> {
+    if (port === null) return 0
+    await this.oscIn.open(port)
+    return this.oscIn.port
   }
 
   add(ws: SocketLike): Conn {
@@ -499,7 +512,58 @@ export class Hub {
       if (msg.collapsed) cue.collapsed = true
       else delete cue.collapsed
     }
+    if (msg.oscTrigger === null) delete cue.oscTrigger
+    else if (typeof msg.oscTrigger === 'string' && isCueTriggerAddress(msg.oscTrigger)) cue.oscTrigger = msg.oscTrigger
     this.commit()
+  }
+
+  private onOsc(address: string, args: OscInArg[]): void {
+    const path = address.trim().replace(/\/+$/, '')
+    if (!path.startsWith('/')) return
+    if (path === '/synclab/go' || path === '/go') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+      const cueId = this.data.standbyCueId
+      if (!cueId) return
+      console.log(`OSC ${path} GO`)
+      this.go(cueId)
+      return
+    }
+    if (path === '/synclab/panic' || path === '/panic') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+      console.log(`OSC ${path} PANIC`)
+      this.panic()
+      return
+    }
+    const fromPath = cueFromOscPath(this.data.cues, path)
+    if (fromPath) {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+      console.log(`OSC ${path} "${fromPath.name}"`)
+      this.fireCue(fromPath.id)
+      return
+    }
+    if (path === '/synclab/cue') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+      const cue = cueFromOscArgs(this.data.cues, args)
+      if (!cue) return
+      console.log(`OSC ${path} "${cue.name}"`)
+      this.fireCue(cue.id)
+      return
+    }
+    const custom = this.data.cues.find((cue) => cue.oscTrigger === path)
+    if (!custom) return
+    if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+    console.log(`OSC ${path} "${custom.name}"`)
+    this.fireCue(custom.id)
+  }
+
+  /** Move standby onto this cue when needed, then fire it. */
+  private fireCue(cueId: string): void {
+    if (!this.data.cues.some((cue) => cue.id === cueId)) return
+    if (this.data.standbyCueId !== cueId) {
+      this.clearAuto()
+      this.data.standbyCueId = cueId
+    }
+    this.go(cueId)
   }
 
   private moveCues(ids: string[], direction: 'up' | 'down'): void {
@@ -842,6 +906,7 @@ export class Hub {
         })),
         sent: Object.fromEntries(this.data.outputs.map((output) => [output.id, this.sent.get(output.id) ?? null])),
         midiPorts: this.midiPorts,
+        oscListen: this.oscIn.port,
         fadingUntil: this.fadingUntil,
       },
     }
@@ -867,4 +932,24 @@ export class Hub {
     if (conn.ws.readyState !== 1) return
     conn.ws.send(JSON.stringify(msg))
   }
+}
+
+const CUE_PATH = /^\/synclab\/cue\/([^/]+)(?:\/go)?$/
+const SHORT_PATH = /^\/synclab\/([^/]+)\/go$/
+
+function cueFromOscPath(cues: Cue[], path: string): Cue | null {
+  const numbered = CUE_PATH.exec(path)
+  if (numbered) return cueByOscToken(cues, numbered[1])
+  const short = SHORT_PATH.exec(path)
+  if (!short || short[1] === 'cue') return null
+  return cueByOscToken(cues, short[1])
+}
+
+function cueFromOscArgs(cues: Cue[], args: readonly OscInArg[]): Cue | null {
+  const first = args[0]
+  if (typeof first === 'number' && Number.isFinite(first) && first >= 1 && Math.abs(first - Math.round(first)) < 1e-6) {
+    return cueByOscToken(cues, String(Math.round(first)))
+  }
+  if (typeof first !== 'string') return null
+  return cueByOscToken(cues, first)
 }

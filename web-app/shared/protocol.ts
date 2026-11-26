@@ -86,6 +86,8 @@ export interface Cue {
   parentId?: string
   /** Group rows hide their children in the cue list. */
   collapsed?: boolean
+  /** OSC address that fires this cue. The show server is the listener. */
+  oscTrigger?: string
   actions: CueAction[]
 }
 
@@ -140,6 +142,8 @@ export interface LiveSnapshot {
   sent: Record<string, string | null>
   /** MIDI output names currently available on the show server. */
   midiPorts: string[]
+  /** UDP port that accepts cue triggers. 0 means the listener is not bound. */
+  oscListen: number
   /** Server time when an Esc fade finishes and the screens go black. */
   fadingUntil: number | null
 }
@@ -193,6 +197,7 @@ export type ClientMessage =
       preWaitMs?: number
       followActionId?: string | null
       collapsed?: boolean
+      oscTrigger?: string | null
     }
   | { type: 'deleteCue'; cueId: string }
   | { type: 'deleteCues'; cueIds: string[] }
@@ -247,6 +252,16 @@ export function mediaKindsFor(kind: OutputKind): readonly MediaKind[] {
 
 export function isOscAddress(value: string): boolean {
   return value.length >= 1 && value.length <= 200 && /^\/[^\s#*,?\[\]{}]*$/.test(value)
+}
+
+/** A cue's own trigger. Show commands such as /synclab/go stay reserved. */
+export function isCueTriggerAddress(value: string): boolean {
+  const path = value.trim().replace(/\/+$/, '')
+  if (path.length < 2 || !isOscAddress(path)) return false
+  if (path === '/go' || path === '/panic' || path === '/synclab' || path === '/synclab/go' || path === '/synclab/panic' || path === '/synclab/cue') return false
+  if (/^\/synclab\/cue\/[^/]+(?:\/go)?$/.test(path)) return false
+  if (/^\/synclab\/[^/]+\/go$/.test(path)) return false
+  return true
 }
 
 export function isOscHost(value: string): boolean {
@@ -654,6 +669,15 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       if ('collapsed' in value) {
         if (typeof value.collapsed !== 'boolean') return null
         msg.collapsed = value.collapsed
+        any = true
+      }
+      if ('oscTrigger' in value) {
+        if (value.oscTrigger === null || value.oscTrigger === '') msg.oscTrigger = null
+        else if (typeof value.oscTrigger === 'string') {
+          const address = value.oscTrigger.trim().replace(/\/+$/, '')
+          if (!isCueTriggerAddress(address)) return null
+          msg.oscTrigger = address
+        } else return null
         any = true
       }
       if (!any) return null

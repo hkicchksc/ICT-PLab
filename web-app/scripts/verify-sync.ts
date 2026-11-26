@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
-import { deleteCueIds, groupCueIds, moveCueIds, pasteCueList, ungroupCueIds } from '../shared/cue-list'
+import { cueByOscToken, deleteCueIds, groupCueIds, moveCueIds, pasteCueList, ungroupCueIds } from '../shared/cue-list'
 import {
   cueWarnings,
   layerFadeMs,
@@ -18,7 +18,7 @@ import {
   type ServerMessage,
 } from '../shared/protocol'
 import { startServer, type RunningServer } from '../server/index'
-import { encodeOsc } from '../server/osc'
+import { decodeOsc, encodeOsc } from '../server/osc'
 
 function checkLookFolding(): void {
   const image: CueAction = { id: 'i', outputId: 'stage-left', kind: 'image', src: '/media/a.png' }
@@ -93,6 +93,9 @@ function checkCueList(): void {
   assert.equal(ungrouped.some((cue) => cue.parentId), false)
   const removed = deleteCueIds(grouped ?? [], ['g'])
   assert.deepEqual(removed.map((cue) => cue.id), ['b'])
+  assert.equal(cueByOscToken(grouped ?? [], '1.1')?.id, 'a')
+  assert.equal(cueByOscToken(grouped ?? [], '2')?.id, 'b')
+  assert.equal(cueByOscToken(grouped ?? [], 'one')?.id, 'a')
   console.log('cue list edit helpers ok')
 }
 
@@ -101,6 +104,16 @@ function checkPackets(): void {
   assert.equal(encodeOsc('/go', [{ type: 's', value: 'go' }]).toString('hex'), '2f676f002c730000676f0000')
   assert.equal(encodeOsc('/f', [{ type: 'f', value: 1 }]).toString('hex'), '2f6600002c6600003f800000')
   assert.equal(encodeOsc('/b', [{ type: 'T' }]).toString('hex'), '2f6200002c540000')
+  assert.deepEqual(decodeOsc(encodeOsc('/cue', [{ type: 'i', value: 1 }])), [{ address: '/cue', args: [1] }])
+  assert.deepEqual(decodeOsc(encodeOsc('/go', [{ type: 's', value: 'go' }])), [{ address: '/go', args: ['go'] }])
+  assert.deepEqual(decodeOsc(encodeOsc('/f', [{ type: 'f', value: 1 }])), [{ address: '/f', args: [1] }])
+  assert.deepEqual(decodeOsc(encodeOsc('/b', [{ type: 'T' }])), [{ address: '/b', args: [true] }])
+  const message = encodeOsc('/go', [])
+  const size = Buffer.alloc(4)
+  size.writeInt32BE(message.length)
+  const head = Buffer.alloc(16)
+  head.write('#bundle\0', 0, 'ascii')
+  assert.deepEqual(decodeOsc(Buffer.concat([head, size, message])), [{ address: '/go', args: [] }])
   assert.deepEqual(
     midiBytes({ id: 'm', outputId: 'x', kind: 'midi', midiMessage: 'noteOn', midiChannel: 2, midiData1: 60, midiData2: 100 }),
     [0x91, 60, 100],
@@ -214,6 +227,17 @@ function listenUdp(): Promise<{ port: number; socket: dgram.Socket; next: () => 
   })
 }
 
+function sendOsc(port: number, address: string, args: Parameters<typeof encodeOsc>[1]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4')
+    socket.send(encodeOsc(address, args), port, '127.0.0.1', (err) => {
+      socket.close()
+      if (err) reject(err)
+      else resolve()
+    })
+  })
+}
+
 async function main(): Promise<void> {
   checkLookFolding()
   checkPackets()
@@ -222,7 +246,7 @@ async function main(): Promise<void> {
   let server: RunningServer | null = null
   const peers: Peer[] = []
   try {
-    server = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir })
+    server = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir, oscListen: 0 })
     const ctl = new Peer(server.port)
     const left = new Peer(server.port)
     const mirror = new Peer(server.port)
@@ -677,6 +701,42 @@ async function main(): Promise<void> {
     ctl.send({ type: 'deleteCues', cueIds: [leftCue, rightCue] })
     await ctl.until('selection deleted', () => !ctl.latestState()?.show.cues.some((cue) => cue.id === leftCue || cue.id === rightCue))
     console.log('group, paste, and multi-delete ok')
+
+    assert.ok(server.oscListen > 0, 'osc listener bound')
+    const order = ctl.latestState()?.show.cues ?? []
+    assert.equal(order[0]?.id, 'cue-blackout')
+    assert.equal(order[1]?.id, 'cue-bars')
+    const afterBars = order[order.findIndex((cue) => cue.id === 'cue-bars') + 1]?.id
+    assert.ok(afterBars)
+    ctl.send({ type: 'updateCue', cueId: 'cue-bars', oscTrigger: '/house/bars' })
+    await ctl.until('osc trigger stored', () => ctl.latestState()?.show.cues.find((cue) => cue.id === 'cue-bars')?.oscTrigger === '/house/bars')
+    ctl.send({ type: 'setStandby', cueId: 'cue-next' })
+    await ctl.until('osc target is not standby', () => ctl.latestState()?.live.standbyCueId === 'cue-next')
+    left.mark()
+    await sendOsc(server.oscListen, '/house/bars', [])
+    await left.until('osc trigger fired', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
+    await ctl.until('osc trigger advanced', () => ctl.latestState()?.live.standbyCueId === afterBars)
+
+    ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
+    await ctl.until('blackout standby', () => ctl.latestState()?.live.standbyCueId === 'cue-blackout')
+    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 0 }])
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'a release does not fire')
+    left.mark()
+    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
+    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
+    await ctl.until('osc go', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-bars', 'holding go does not fire the next cue')
+    assert.equal(left.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === 'cue-blackout').length, 1)
+
+    left.mark()
+    await sendOsc(server.oscListen, '/synclab/cue', [{ type: 's', value: 'Color bars' }])
+    await left.until('osc cue by name', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
+    await ctl.until('named cue advanced', () => ctl.latestState()?.live.standbyCueId === afterBars)
+    await sendOsc(server.oscListen, '/synclab/panic', [])
+    await ctl.until('osc panic', () => ctl.latestState()?.live.looks['stage-left'] === null && ctl.latestState()?.live.standbyCueId === afterBars)
+    console.log('osc cue trigger ok')
 
     const beforeLock = ctl.latestState()?.show.cues.length ?? 0
     ctl.send({ type: 'setLocked', locked: true })
