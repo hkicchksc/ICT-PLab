@@ -99,7 +99,7 @@ The controller and the output pages are then both served on port **8788**.
 4. Select the standby cue. **GO** or **Space** fires it. The first of two simultaneous GO presses wins; the other is ignored.
 5. **Panic** blacks out every output and stops audio without moving standby.
 
-The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat.
+The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
 
 Uploads are written to `web-app/data/media/` and referenced from `web-app/data/show.json`. That directory is the whole show: copy it to move a show to another machine.
 

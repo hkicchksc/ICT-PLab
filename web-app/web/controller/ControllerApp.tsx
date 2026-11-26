@@ -855,6 +855,7 @@ function CueInspector({
     preWaitMs?: number
     followActionId?: string | null
     oscTrigger?: string | null
+    oscTriggerStandby?: boolean
   }) => void
   onStandby: () => void
   onUngroup: () => void
@@ -939,7 +940,7 @@ function CueInspector({
           <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
         </label>
         <label className="field">
-          <FieldLabel tip="A message to this address fires this cue, even when another cue is on standby. The show server is the listener. /synclab/go still fires standby.">
+          <FieldLabel tip="A message to this address fires this cue, even when another cue is on standby. Standby stays where it is unless Change standby is checked. The show server is the listener. /synclab/go still fires standby.">
             OSC trigger
           </FieldLabel>
           <AddressField
@@ -953,6 +954,17 @@ function CueInspector({
             {oscListen > 0 ? `UDP ${oscListen} · ` : ''}
             /synclab/cue/{numbers.get(cue.id)}/go
           </span>
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={cue.oscTriggerStandby === true}
+            aria-label="Change standby"
+            onChange={(event) => onUpdate({ oscTriggerStandby: event.target.checked })}
+          />
+          <FieldLabel tip="When this address arrives, standby moves onto this cue and it fires, then standby moves on. Leave this off to fire the cue and keep the current standby.">
+            Change standby
+          </FieldLabel>
         </label>
         <label className="field">
           <FieldLabel tip="What happens after this cue fires: wait for GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick.">After this cue</FieldLabel>

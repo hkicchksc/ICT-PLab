@@ -296,6 +296,31 @@ export class Hub {
     this.clearFade()
     const cue = this.data.cues[index]
     const goAt = scheduledGoAt ?? Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
+    const fired = this.dispatchCue(cue, goAt)
+    const successorId = this.successorId(cue, index)
+    this.data.standbyCueId = successorId
+    if (!interrupted && successorId !== null && cue.continue === 'auto') {
+      const nextPreWait = this.cue(successorId)?.preWaitMs ?? 0
+      this.scheduleAuto(successorId, goAt + (cue.autoAfterMs ?? 0) + nextPreWait)
+    } else if (!interrupted && successorId !== null && cue.continue === 'follow') {
+      this.armFollow(cue, successorId)
+    }
+    console.log(`GO "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    this.commit({ arm: true })
+  }
+
+  /** Fire this cue's actions and leave the standby cue where it is. */
+  private playCueOnly(cueId: string): void {
+    const cue = this.cue(cueId)
+    if (!cue) return
+    this.clearFade()
+    const goAt = Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
+    const fired = this.dispatchCue(cue, goAt)
+    console.log(`GO "${cue.name}" standby held -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    this.commit()
+  }
+
+  private dispatchCue(cue: Cue, goAt: number): string[] {
     const groups = new Map<string, CueAction[]>()
     const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
     for (const source of sources) for (const action of source.actions) {
@@ -324,16 +349,7 @@ export class Hub {
       else delete this.data.looks[outputId]
       this.sendOutput(outputId, { type: 'fire', cueId: cue.id, goAt, actions })
     }
-    const successorId = this.successorId(cue, index)
-    this.data.standbyCueId = successorId
-    if (!interrupted && successorId !== null && cue.continue === 'auto') {
-      const nextPreWait = this.cue(successorId)?.preWaitMs ?? 0
-      this.scheduleAuto(successorId, goAt + (cue.autoAfterMs ?? 0) + nextPreWait)
-    } else if (!interrupted && successorId !== null && cue.continue === 'follow') {
-      this.armFollow(cue, successorId)
-    }
-    console.log(`GO "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
-    this.commit({ arm: true })
+    return fired
   }
 
   private panic(): void {
@@ -514,6 +530,10 @@ export class Hub {
     }
     if (msg.oscTrigger === null) delete cue.oscTrigger
     else if (typeof msg.oscTrigger === 'string' && isCueTriggerAddress(msg.oscTrigger)) cue.oscTrigger = msg.oscTrigger
+    if (typeof msg.oscTriggerStandby === 'boolean') {
+      if (msg.oscTriggerStandby) cue.oscTriggerStandby = true
+      else delete cue.oscTriggerStandby
+    }
     this.commit()
   }
 
@@ -553,7 +573,8 @@ export class Hub {
     if (!custom) return
     if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
     console.log(`OSC ${path} "${custom.name}"`)
-    this.fireCue(custom.id)
+    if (custom.oscTriggerStandby) this.fireCue(custom.id)
+    else this.playCueOnly(custom.id)
   }
 
   /** Move standby onto this cue when needed, then fire it. */

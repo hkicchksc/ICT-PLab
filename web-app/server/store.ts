@@ -171,6 +171,7 @@ function readCue(value: unknown, outputs: OutputDef[]): Cue | null {
     const address = value.oscTrigger.trim().replace(/\/+$/, '')
     if (isCueTriggerAddress(address)) cue.oscTrigger = address
   }
+  if (value.oscTriggerStandby === true) cue.oscTriggerStandby = true
   return cue
 }
 

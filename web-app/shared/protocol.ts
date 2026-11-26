@@ -88,6 +88,8 @@ export interface Cue {
   collapsed?: boolean
   /** OSC address that fires this cue. The show server is the listener. */
   oscTrigger?: string
+  /** When set, that address also moves standby onto this cue before it fires. */
+  oscTriggerStandby?: boolean
   actions: CueAction[]
 }
 
@@ -198,6 +200,7 @@ export type ClientMessage =
       followActionId?: string | null
       collapsed?: boolean
       oscTrigger?: string | null
+      oscTriggerStandby?: boolean
     }
   | { type: 'deleteCue'; cueId: string }
   | { type: 'deleteCues'; cueIds: string[] }
@@ -678,6 +681,11 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
           if (!isCueTriggerAddress(address)) return null
           msg.oscTrigger = address
         } else return null
+        any = true
+      }
+      if ('oscTriggerStandby' in value) {
+        if (typeof value.oscTriggerStandby !== 'boolean') return null
+        msg.oscTriggerStandby = value.oscTriggerStandby
         any = true
       }
       if (!any) return null
