@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
-import { cueByOscToken, deleteCueIds, groupCueIds, moveCueIds, pasteCueList, ungroupCueIds } from '../shared/cue-list'
+import { cueByOscToken, deleteCueIds, groupCueIds, moveCueIds, pasteCueList, placeCueIds, ungroupCueIds } from '../shared/cue-list'
 import {
   cueWarnings,
   layerFadeMs,
@@ -84,7 +84,21 @@ function checkCueList(): void {
     childMoved.filter((cue) => cue.parentId === 'g').map((cue) => cue.id),
     ['c', 'a'],
   )
-  const pasted = pasteCueList(childMoved, 'b', [plain('a', 'One')], () => 'new')
+  const draggedOut = placeCueIds(childMoved, ['a'], 'b', 'before')
+  assert.equal(draggedOut.find((cue) => cue.id === 'a')?.parentId, undefined)
+  assert.deepEqual(draggedOut.map((cue) => cue.id), ['a', 'b', 'g', 'c'])
+  const draggedIn = placeCueIds(draggedOut, ['b'], 'g', 'into')
+  assert.equal(draggedIn.find((cue) => cue.id === 'b')?.parentId, 'g')
+  assert.deepEqual(
+    draggedIn.filter((cue) => cue.parentId === 'g').map((cue) => cue.id),
+    ['c', 'b'],
+  )
+  const reordered = placeCueIds(draggedIn, ['b'], 'c', 'before')
+  assert.deepEqual(
+    reordered.filter((cue) => cue.parentId === 'g').map((cue) => cue.id),
+    ['b', 'c'],
+  )
+  const pasted = pasteCueList(reordered, 'a', [plain('x', 'One')], () => 'new')
   assert.equal(pasted.ids.length, 1)
   assert.notEqual(pasted.ids[0], 'a')
   assert.equal(pasted.cues.find((cue) => cue.id === pasted.ids[0])?.actions[0]?.kind, 'blackout')

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { cueNumbers, groupMembers, moveCueIds } from '@shared/cue-list'
+import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { cueNumbers, groupMembers, moveCueIds, placeCueIds, type CuePlacement } from '@shared/cue-list'
 import {
   DEFAULT_AUTO_AFTER_MS,
   DEFAULT_FADE_MS,
@@ -155,6 +155,10 @@ export function ControllerApp() {
   const [outputKind, setOutputKind] = useState<OutputKind>('screen')
   const [skew, setSkew] = useState(0)
   const [now, setNow] = useState(() => Date.now())
+  const [draggingIds, setDraggingIds] = useState<string[]>([])
+  const [dropTarget, setDropTarget] = useState<{ id: string; placement: CuePlacement } | null>(null)
+  const draggingIdsRef = useRef<string[]>([])
+  const [cueMenu, setCueMenu] = useState<{ cueId: string; x: number; y: number } | null>(null)
 
   const send = useCallback((msg: Parameters<ShowSocket['send']>[0]) => {
     sockRef.current?.send(msg)
@@ -329,6 +333,75 @@ export function ControllerApp() {
     else send({ type: 'deleteCues', cueIds: ids })
   }, [chosenIds, send, show])
 
+  const clearDrag = useCallback(() => {
+    draggingIdsRef.current = []
+    setDraggingIds([])
+    setDropTarget(null)
+  }, [])
+
+  const placementFor = useCallback((cue: Cue, clientY: number, top: number, height: number): CuePlacement => {
+    const y = (clientY - top) / Math.max(height, 1)
+    if (cue.role === 'group') {
+      if (y < 0.25) return 'before'
+      if (y > 0.75) return 'after'
+      return 'into'
+    }
+    return y < 0.5 ? 'before' : 'after'
+  }, [])
+
+  const onCueDragStart = useCallback(
+    (event: DragEvent<HTMLElement>, cueId: string) => {
+      if (!show || show.locked) {
+        event.preventDefault()
+        return
+      }
+      const selected = chosenIds()
+      const ids = selected.includes(cueId) && selected.length > 1 ? selected : [cueId]
+      draggingIdsRef.current = ids
+      setDraggingIds(ids)
+      setDropTarget(null)
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', ids.join(','))
+    },
+    [chosenIds, show],
+  )
+
+  const onCueDragOver = useCallback(
+    (event: DragEvent<HTMLElement>, cue: Cue) => {
+      const ids = draggingIdsRef.current
+      if (!ids.length || !show || show.locked) return
+      if (ids.includes(cue.id)) {
+        setDropTarget(null)
+        return
+      }
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement = placementFor(cue, event.clientY, rect.top, rect.height)
+      setDropTarget((current) => (current?.id === cue.id && current.placement === placement ? current : { id: cue.id, placement }))
+    },
+    [placementFor, show],
+  )
+
+  const onCueDrop = useCallback(
+    (event: DragEvent<HTMLElement>, cue: Cue) => {
+      event.preventDefault()
+      const ids = draggingIdsRef.current
+      if (!ids.length || !show || show.locked || ids.includes(cue.id)) {
+        clearDrag()
+        return
+      }
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement = placementFor(cue, event.clientY, rect.top, rect.height)
+      const next = placeCueIds(show.cues, ids, cue.id, placement)
+      if (!sameCueOrder(show.cues, next) || next.some((item, index) => item.parentId !== show.cues[index]?.parentId)) {
+        send({ type: 'placeCues', cueIds: ids, targetId: cue.id, placement })
+      }
+      clearDrag()
+    },
+    [clearDrag, placementFor, send, show],
+  )
+
   const selectCue = useCallback(
     (event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, cueId: string, visible: string[]) => {
       if (event.shiftKey && anchorRef.current) {
@@ -359,6 +432,11 @@ export function ControllerApp() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.code === 'Escape' && !event.repeat && cueMenu) {
+        event.preventDefault()
+        setCueMenu(null)
+        return
+      }
       const target = event.target as HTMLElement | null
       if (target?.closest('input, textarea, select, .field-name')) return
       const key = event.key.toLowerCase()
@@ -393,7 +471,7 @@ export function ControllerApp() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [copyCues, deleteSelected, fadeOrCut, go, groupSelected, pasteCues])
+  }, [copyCues, cueMenu, deleteSelected, fadeOrCut, go, groupSelected, pasteCues])
 
   const targetIds = new Set(standby && show ? actionsOf(show.cues, standby).map((action) => action.outputId) : [])
   const nameOf = (outputId: string) => show?.outputs.find((output) => output.id === outputId)?.name ?? outputId
@@ -442,9 +520,27 @@ export function ControllerApp() {
   const visibleIds = visibleCues.map((cue) => cue.id)
   const canGroup = !!show && !show.locked && groupMembers(show.cues, [...picked]).length >= 2
   const canUngroup = !!show && !show.locked && [...picked].some((id) => show.cues.some((cue) => cue.id === id && cue.role === 'group'))
+  const menuCue = cueMenu ? show?.cues.find((cue) => cue.id === cueMenu.cueId) ?? null : null
+
+  function openCueMenu(event: { clientX: number; clientY: number; preventDefault: () => void; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, cueId: string) {
+    event.preventDefault()
+    if (!picked.has(cueId) || event.shiftKey || event.metaKey || event.ctrlKey) {
+      selectCue({ shiftKey: false, metaKey: false, ctrlKey: false }, cueId, visibleIds)
+    }
+    const pad = 8
+    const width = 300
+    const height = 420
+    setCueMenu({
+      cueId,
+      x: Math.max(pad, Math.min(event.clientX, window.innerWidth - width - pad)),
+      y: Math.max(pad, Math.min(event.clientY, window.innerHeight - height - pad)),
+    })
+  }
 
   return (
-    <div className="app">
+    <div className="app" onContextMenu={(event) => {
+      if (!(event.target as HTMLElement | null)?.closest('.cue-row, .cue-props-menu')) setCueMenu(null)
+    }}>
       <header className="topbar">
         <div className="brand">
           <span className="mark" aria-hidden="true" />
@@ -542,9 +638,41 @@ export function ControllerApp() {
               const moveIds = picked.has(cue.id) && picked.size > 1 ? [...picked] : [cue.id]
               const actionsOpen = openActions.has(cue.id)
               const showActions = cue.role !== 'group' && cue.actions.length > 0
+              const dropClass =
+                dropTarget?.id === cue.id
+                  ? dropTarget.placement === 'before'
+                    ? ' drop-before'
+                    : dropTarget.placement === 'after'
+                      ? ' drop-after'
+                      : ' drop-into'
+                  : ''
+              const isDragging = draggingIds.includes(cue.id)
               return (
                 <div key={cue.id} className={cue.parentId ? 'cue-block is-child' : 'cue-block'}>
-                  <div className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${cue.role === 'group' ? ' is-group' : ''}`} data-standby={isStandby ? 'true' : 'false'}>
+                  <div
+                    className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${cue.role === 'group' ? ' is-group' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
+                    data-standby={isStandby ? 'true' : 'false'}
+                    onContextMenu={(event) => openCueMenu(event, cue.id)}
+                    onDragOver={(event) => onCueDragOver(event, cue)}
+                    onDragLeave={(event) => {
+                      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                        setDropTarget((current) => (current?.id === cue.id ? null : current))
+                      }
+                    }}
+                    onDrop={(event) => onCueDrop(event, cue)}
+                  >
+                    <button
+                      type="button"
+                      className="cue-grip"
+                      draggable={!show?.locked}
+                      aria-label="Drag to reorder"
+                      title="Drag to reorder"
+                      disabled={!!show?.locked}
+                      onDragStart={(event) => onCueDragStart(event, cue.id)}
+                      onDragEnd={clearDrag}
+                    >
+                      ⋮⋮
+                    </button>
                     {cue.role === 'group' ? (
                       <button
                         type="button"
@@ -791,6 +919,48 @@ export function ControllerApp() {
         </aside>
       </div>
 
+      {menuCue && cueMenu && show && (
+        <CuePropsMenu
+          cue={menuCue}
+          cues={show.cues}
+          x={cueMenu.x}
+          y={cueMenu.y}
+          locked={!!show.locked}
+          isStandby={menuCue.id === live?.standbyCueId}
+          canGroup={canGroup}
+          canUngroup={canUngroup}
+          canPaste={!!clipboard?.length && !show.locked}
+          selectedCount={picked.has(menuCue.id) ? picked.size : 1}
+          onClose={() => setCueMenu(null)}
+          onRename={(name) => send({ type: 'updateCue', cueId: menuCue.id, name })}
+          onUpdate={(patch) => send({ type: 'updateCue', cueId: menuCue.id, ...patch })}
+          onStandby={() => {
+            send({ type: 'setStandby', cueId: menuCue.id })
+            setCueMenu(null)
+          }}
+          onGroup={() => {
+            groupSelected()
+            setCueMenu(null)
+          }}
+          onUngroup={() => {
+            ungroupSelected()
+            setCueMenu(null)
+          }}
+          onCopy={() => {
+            copyCues()
+            setCueMenu(null)
+          }}
+          onPaste={() => {
+            pasteCues()
+            setCueMenu(null)
+          }}
+          onDelete={() => {
+            deleteSelected()
+            setCueMenu(null)
+          }}
+        />
+      )}
+
       <footer className="transport">
         <button type="button" className="go" disabled={!standby || status !== 'open'} onClick={go}>
           GO
@@ -812,6 +982,162 @@ export function ControllerApp() {
           Panic
         </button>
       </footer>
+    </div>
+  )
+}
+
+function CuePropsMenu({
+  cue,
+  cues,
+  x,
+  y,
+  locked,
+  isStandby,
+  canGroup,
+  canUngroup,
+  canPaste,
+  selectedCount,
+  onClose,
+  onRename,
+  onUpdate,
+  onStandby,
+  onGroup,
+  onUngroup,
+  onCopy,
+  onPaste,
+  onDelete,
+}: {
+  cue: Cue
+  cues: Cue[]
+  x: number
+  y: number
+  locked: boolean
+  isStandby: boolean
+  canGroup: boolean
+  canUngroup: boolean
+  canPaste: boolean
+  selectedCount: number
+  onClose: () => void
+  onRename: (name: string) => void
+  onUpdate: (patch: {
+    continue?: CueContinue
+    autoAfterMs?: number
+    loopToCueId?: string | null
+    note?: string
+    preWaitMs?: number
+  }) => void
+  onStandby: () => void
+  onGroup: () => void
+  onUngroup: () => void
+  onCopy: () => void
+  onPaste: () => void
+  onDelete: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const mode = followMode(cue)
+  const isGroupCue = cue.role === 'group'
+  const numbers = cueNumbers(cues)
+
+  useEffect(() => {
+    function onPointerDown(event: MouseEvent) {
+      if (!ref.current?.contains(event.target as Node)) onClose()
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    return () => window.removeEventListener('mousedown', onPointerDown)
+  }, [onClose])
+
+  function setMode(next: 'wait' | 'auto' | 'follow' | 'loop') {
+    if (next === 'wait') {
+      onUpdate({ continue: 'manual' })
+      return
+    }
+    if (next === 'follow') {
+      onUpdate({ continue: 'follow', loopToCueId: null })
+      return
+    }
+    const autoAfterMs = cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS
+    if (next === 'auto') {
+      onUpdate({ continue: 'auto', autoAfterMs, loopToCueId: null })
+      return
+    }
+    const known = cue.loopToCueId && cues.some((item) => item.id === cue.loopToCueId)
+    onUpdate({ continue: 'auto', autoAfterMs, loopToCueId: known ? cue.loopToCueId : cue.id })
+  }
+
+  return (
+    <div ref={ref} className="cue-props-menu" role="dialog" aria-label="Cue properties" style={{ left: x, top: y }}>
+      <div className="cue-props-head">
+        <strong>{isGroupCue ? 'Group' : 'Cue'} properties</strong>
+        <button type="button" className="text-btn" onClick={onClose} aria-label="Close">
+          Close
+        </button>
+      </div>
+      <fieldset className="cue-props-fields plain-set" disabled={locked}>
+        <label className="field">
+          <span className="field-name">Name</span>
+          <TextCommit value={cue.name} ariaLabel="Cue name" onCommit={onRename} />
+        </label>
+        <label className="field">
+          <span className="field-name">Note</span>
+          <NoteField value={cue.note ?? ''} onCommit={(note) => onUpdate({ note })} />
+        </label>
+        <label className="field">
+          <span className="field-name">Pre-wait</span>
+          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
+        </label>
+        <label className="field">
+          <span className="field-name">After this cue</span>
+          <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
+            <option value="wait">Wait for GO</option>
+            <option value="auto">Auto next</option>
+            {!isGroupCue && <option value="follow">When media ends</option>}
+            {isGroupCue && mode === 'follow' && <option value="follow">When media ends</option>}
+            <option value="loop">Loop to cue</option>
+          </select>
+        </label>
+        {(mode === 'auto' || mode === 'loop') && (
+          <label className="field">
+            <span className="field-name">After</span>
+            <SecondsField ms={cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS} onCommit={(autoAfterMs) => onUpdate({ autoAfterMs })} />
+          </label>
+        )}
+        {mode === 'loop' && (
+          <label className="field">
+            <span className="field-name">Loop to</span>
+            <select
+              aria-label="Loop to cue"
+              value={cues.some((item) => item.id === cue.loopToCueId) ? cue.loopToCueId : cue.id}
+              onChange={(event) => onUpdate({ loopToCueId: event.target.value })}
+            >
+              {cues.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {numbers.get(item.id)} {item.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </fieldset>
+      <div className="cue-props-actions">
+        <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
+          Set standby
+        </button>
+        <button type="button" className="text-btn" disabled={!canGroup} onClick={onGroup}>
+          Group
+        </button>
+        <button type="button" className="text-btn" disabled={!canUngroup} onClick={onUngroup}>
+          Ungroup
+        </button>
+        <button type="button" className="text-btn" onClick={onCopy}>
+          Copy
+        </button>
+        <button type="button" className="text-btn" disabled={!canPaste} onClick={onPaste}>
+          Paste
+        </button>
+        <button type="button" className="text-btn danger" disabled={locked} onClick={onDelete}>
+          {selectedCount > 1 ? `Delete ${selectedCount}` : isGroupCue ? 'Delete group' : 'Delete cue'}
+        </button>
+      </div>
     </div>
   )
 }

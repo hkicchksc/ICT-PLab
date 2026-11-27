@@ -231,6 +231,131 @@ export function moveCueIds(cues: Cue[], ids: string[], direction: 'up' | 'down')
   return flatten(shiftFlags(units, flags, direction))
 }
 
+export type CuePlacement = 'before' | 'after' | 'into'
+
+type Chunk = { kind: 'unit'; unit: Unit } | { kind: 'child'; cue: Cue }
+
+function takeChunks(units: Unit[], ids: string[]): { remaining: Unit[]; chunks: Chunk[] } {
+  const selected = new Set(ids)
+  const chunks: Chunk[] = []
+  const remaining: Unit[] = []
+  for (const unit of units) {
+    if (selected.has(unit.cue.id)) {
+      chunks.push({ kind: 'unit', unit: { cue: unit.cue, children: unit.children.slice() } })
+      continue
+    }
+    if (unit.cue.role === 'group') {
+      const kept: Cue[] = []
+      for (const child of unit.children) {
+        if (selected.has(child.id)) chunks.push({ kind: 'child', cue: child })
+        else kept.push(child)
+      }
+      remaining.push({ cue: unit.cue, children: kept })
+      continue
+    }
+    remaining.push(unit)
+  }
+  return { remaining, chunks }
+}
+
+function chunkAsChild(chunk: Chunk): Cue | null {
+  if (chunk.kind === 'child') {
+    const next: Cue = { ...chunk.cue, actions: chunk.cue.actions.map(copyAction) }
+    delete next.role
+    delete next.collapsed
+    return next
+  }
+  if (chunk.unit.cue.role === 'group') return null
+  const next: Cue = { ...chunk.unit.cue, actions: chunk.unit.cue.actions.map(copyAction) }
+  delete next.role
+  delete next.collapsed
+  delete next.parentId
+  return next
+}
+
+function chunkAsUnit(chunk: Chunk): Unit {
+  if (chunk.kind === 'unit') {
+    return {
+      cue: { ...chunk.unit.cue, actions: chunk.unit.cue.actions.map(copyAction) },
+      children: chunk.unit.children.map((child) => {
+        const next: Cue = { ...child, actions: child.actions.map(copyAction) }
+        delete next.role
+        delete next.collapsed
+        return next
+      }),
+    }
+  }
+  const cue: Cue = { ...chunk.cue, actions: chunk.cue.actions.map(copyAction) }
+  delete cue.role
+  delete cue.collapsed
+  delete cue.parentId
+  return { cue, children: [] }
+}
+
+/** Drop selected cues before/after a target, or into a group. */
+export function placeCueIds(cues: Cue[], ids: string[], targetId: string, placement: CuePlacement): Cue[] {
+  const list = normalizeCueList(cues)
+  const units = unitsOf(list)
+  const target = list.find((cue) => cue.id === targetId)
+  if (!target || ids.length === 0) return flatten(units)
+
+  const selected = new Set(ids)
+  if (selected.has(targetId) && placement !== 'into') return flatten(units)
+
+  const { remaining, chunks } = takeChunks(units, ids)
+  if (chunks.length === 0) return flatten(units)
+  if (chunks.some((chunk) => chunk.kind === 'unit' && chunk.unit.cue.id === targetId)) return flatten(units)
+
+  const movingGroups = chunks.some((chunk) => chunk.kind === 'unit' && chunk.unit.cue.role === 'group')
+  let place: CuePlacement = placement
+  let focus = target
+
+  if (place === 'into') {
+    if (focus.role !== 'group' || movingGroups) return flatten(units)
+  } else if (focus.parentId && movingGroups) {
+    const host = remaining.find((unit) => unit.cue.id === focus.parentId) ?? units.find((unit) => unit.cue.id === focus.parentId)
+    if (!host) return flatten(units)
+    focus = host.cue
+  }
+
+  if (place === 'into') {
+    const host = remaining.find((unit) => unit.cue.id === focus.id)
+    if (!host || host.cue.role !== 'group') return flatten(units)
+    const adopted: Cue[] = []
+    for (const chunk of chunks) {
+      const child = chunkAsChild(chunk)
+      if (!child) return flatten(units)
+      child.parentId = host.cue.id
+      adopted.push(child)
+    }
+    host.children = [...host.children, ...adopted]
+    return flatten(remaining)
+  }
+
+  if (focus.parentId) {
+    const host = remaining.find((unit) => unit.cue.id === focus.parentId)
+    if (!host || host.cue.role !== 'group') return flatten(units)
+    const adopted: Cue[] = []
+    for (const chunk of chunks) {
+      const child = chunkAsChild(chunk)
+      if (!child) return flatten(units)
+      child.parentId = host.cue.id
+      adopted.push(child)
+    }
+    const at = host.children.findIndex((child) => child.id === focus.id)
+    if (at < 0) return flatten(units)
+    const insertAt = place === 'before' ? at : at + 1
+    host.children = [...host.children.slice(0, insertAt), ...adopted, ...host.children.slice(insertAt)]
+    return flatten(remaining)
+  }
+
+  const at = remaining.findIndex((unit) => unit.cue.id === focus.id)
+  if (at < 0) return flatten(units)
+  const insertAt = place === 'before' ? at : at + 1
+  const block = chunks.map(chunkAsUnit)
+  return flatten([...remaining.slice(0, insertAt), ...block, ...remaining.slice(insertAt)])
+}
+
 export function remapCues(cues: Cue[], newId: () => string): Cue[] {
   const idMap = new Map(cues.map((cue) => [cue.id, newId()]))
   return cues.map((cue) => {

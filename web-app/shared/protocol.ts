@@ -206,6 +206,7 @@ export type ClientMessage =
   | { type: 'deleteCues'; cueIds: string[] }
   | { type: 'moveCue'; cueId: string; direction: 'up' | 'down' }
   | { type: 'moveCues'; cueIds: string[]; direction: 'up' | 'down' }
+  | { type: 'placeCues'; cueIds: string[]; targetId: string; placement: 'before' | 'after' | 'into' }
   | { type: 'groupCues'; cueIds: string[] }
   | { type: 'ungroupCues'; cueIds: string[] }
   | { type: 'pasteCues'; afterCueId: string | null; cues: Cue[] }
@@ -707,6 +708,13 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       const cueIds = readIdList(value.cueIds)
       if (!cueIds || (value.direction !== 'up' && value.direction !== 'down')) return null
       return { type: 'moveCues', cueIds, direction: value.direction }
+    }
+    case 'placeCues': {
+      const cueIds = readIdList(value.cueIds)
+      const targetId = readId(value.targetId)
+      if (!cueIds || !targetId) return null
+      if (value.placement !== 'before' && value.placement !== 'after' && value.placement !== 'into') return null
+      return { type: 'placeCues', cueIds, targetId, placement: value.placement }
     }
     case 'pasteCues': {
       const afterCueId = value.afterCueId === null ? null : readId(value.afterCueId)

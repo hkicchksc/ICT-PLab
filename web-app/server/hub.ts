@@ -32,6 +32,7 @@ import {
   groupCueIds,
   moveCueIds,
   pasteCueList,
+  placeCueIds,
   standbyAfterDelete,
   ungroupCueIds,
 } from '../shared/cue-list'
@@ -51,6 +52,7 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
   'deleteCues',
   'moveCue',
   'moveCues',
+  'placeCues',
   'groupCues',
   'ungroupCues',
   'pasteCues',
@@ -236,6 +238,9 @@ export class Hub {
         return
       case 'moveCues':
         this.moveCues(msg.cueIds, msg.direction)
+        return
+      case 'placeCues':
+        this.placeCues(msg.cueIds, msg.targetId, msg.placement)
         return
       case 'groupCues':
         this.groupCues(msg.cueIds)
@@ -590,6 +595,18 @@ export class Hub {
   private moveCues(ids: string[], direction: 'up' | 'down'): void {
     const next = moveCueIds(this.data.cues, ids, direction)
     if (next.every((cue, index) => cue.id === this.data.cues[index]?.id)) return
+    this.data.cues = next
+    this.commit()
+  }
+
+  private placeCues(ids: string[], targetId: string, placement: 'before' | 'after' | 'into'): void {
+    const next = placeCueIds(this.data.cues, ids, targetId, placement)
+    if (
+      next.length === this.data.cues.length &&
+      next.every((cue, index) => cue.id === this.data.cues[index]?.id && cue.parentId === this.data.cues[index]?.parentId)
+    ) {
+      return
+    }
     this.data.cues = next
     this.commit()
   }

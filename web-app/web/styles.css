@@ -103,16 +103,46 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 .inspector-body { min-height: 0; display: flex; flex-direction: column; height: 100%; }
 .inspector-scroll, .output-scroll { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 
-.cue-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); }
+.cue-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); position: relative; }
 .cue-block.is-child .cue-row { padding-left: 16px; }
 .cue-row.is-selected { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--text); }
 .cue-row.is-standby { background: var(--amber-dim); box-shadow: inset 3px 0 0 var(--amber); }
 .cue-row.is-selected.is-standby { box-shadow: inset 3px 0 0 var(--amber), inset 0 0 0 1px var(--amber); }
 .cue-row.is-group .cue-name { font-weight: 650; }
+.cue-row.is-dragging { opacity: 0.45; }
+.cue-row.drop-before::before,
+.cue-row.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  background: var(--amber);
+  pointer-events: none;
+  z-index: 2;
+}
+.cue-row.drop-before::before { top: 0; }
+.cue-row.drop-after::after { bottom: 0; }
+.cue-row.drop-into { background: color-mix(in srgb, var(--amber) 18%, transparent); box-shadow: inset 0 0 0 1px var(--amber); }
+.cue-grip {
+  width: 18px;
+  flex: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--line);
+  color: var(--muted);
+  cursor: grab;
+  font-size: 11px;
+  letter-spacing: -2px;
+  line-height: 1;
+}
+.cue-grip:active { cursor: grabbing; }
+.cue-grip:disabled { opacity: 0.3; cursor: default; }
 .twist, .twist-spacer { width: 22px; flex: none; }
 .twist { background: transparent; border: 0; border-right: 1px solid var(--line); color: var(--muted); }
-.cue-action-list { margin: 0; padding: 4px 12px 8px 46px; list-style: none; color: var(--muted); font-size: 12px; }
-.cue-block.is-child .cue-action-list { padding-left: 62px; }
+.cue-action-list { margin: 0; padding: 4px 12px 8px 64px; list-style: none; color: var(--muted); font-size: 12px; }
+.cue-block.is-child .cue-action-list { padding-left: 80px; }
 .cue-action-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .action-head { display: flex; align-items: center; gap: 8px; }
 .action-head .twist { width: 18px; border: 0; }
@@ -384,6 +414,38 @@ textarea.note {
   text-decoration: none;
 }
 .picker-home { color: var(--muted); background: transparent; }
+
+.cue-props-menu {
+  position: fixed;
+  z-index: 30;
+  width: 300px;
+  max-height: min(420px, calc(100vh - 16px));
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.cue-props-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cue-props-head strong { font-size: 13px; }
+.cue-props-fields { display: flex; flex-direction: column; gap: 10px; padding: 0; }
+.cue-props-fields .note { min-height: 52px; }
+.cue-props-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
 
 @media (max-width: 980px) {
   .app { height: auto; min-height: 100%; }
