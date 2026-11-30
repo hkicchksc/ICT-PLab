@@ -9,15 +9,11 @@ import multer from 'multer'
 import { WebSocketServer } from 'ws'
 import { isUdpPort } from '../shared/protocol'
 import { Hub } from './hub'
-import { ShowStore } from './store'
+import { MEDIA_EXT } from './media-files'
+import { ProjectLibrary } from './projects'
+import { extractProjectZip, writeZip } from './zip'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-
-const MEDIA_EXT = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp',
-  '.mp4', '.webm', '.mov', '.m4v',
-  '.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac',
-])
 
 export interface RunningServer {
   port: number
@@ -55,15 +51,13 @@ export function lanHosts(): string[] {
 
 export async function startServer(options: { port: number; host: string; dataDir: string; oscListen?: number }): Promise<RunningServer> {
   const dataDir = options.dataDir
-  const mediaDir = path.join(dataDir, 'media')
-  fs.mkdirSync(mediaDir, { recursive: true })
-  const store = new ShowStore(path.join(dataDir, 'show.json'))
-  const hub = new Hub(store)
+  const projects = new ProjectLibrary(dataDir)
+  const hub = new Hub(projects)
   const oscListen = await hub.openOsc(oscListenPort(options.oscListen))
 
   const upload = multer({
     storage: multer.diskStorage({
-      destination: (_req, _file, cb) => cb(null, mediaDir),
+      destination: (_req, _file, cb) => cb(null, hub.mediaDir()),
       filename: (_req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase().slice(0, 8)
         cb(null, `${randomUUID()}${ext}`)
@@ -80,14 +74,76 @@ export async function startServer(options: { port: number; host: string; dataDir
     },
   })
 
+  const incoming = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname).toLowerCase().slice(0, 8)
+        cb(null, `${randomUUID()}${ext}`)
+      },
+    }),
+    limits: { fileSize: 4 * 1024 * 1024 * 1024 },
+  })
+
   const app = express()
   const server = http.createServer(app)
   const wss = new WebSocketServer({ server, path: '/ws' })
+
+  app.use(express.json({ limit: '2mb' }))
 
   app.get('/api/info', (_req, res) => {
     const address = server.address()
     const port = typeof address === 'object' && address ? address.port : options.port
     res.json({ hosts: lanHosts(), port })
+  })
+
+  app.post('/api/projects', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name : undefined
+    const info = hub.createProject(name)
+    res.json(info)
+  })
+
+  app.post('/api/projects/import', (req, res, next) => {
+    incoming.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        next(err)
+        return
+      }
+      void importUpload(hub, req, res, next)
+    })
+  })
+
+  app.post('/api/projects/:id/open', (req, res) => {
+    if (!hub.openProject(req.params.id)) {
+      res.status(404).json({ error: 'Project not found' })
+      return
+    }
+    res.json({ id: req.params.id })
+  })
+
+  app.get('/api/projects/:id/export', (req, res, next) => {
+    const bundle = hub.exportBundle(req.params.id)
+    if (!bundle) {
+      res.status(404).json({ error: 'Project not found' })
+      return
+    }
+    res.setHeader('Content-Type', 'application/zip')
+    res.setHeader('Content-Disposition', `attachment; filename="${bundle.downloadName}"`)
+    writeZip(res, bundle.entries)
+      .then(() => res.end())
+      .catch((err: unknown) => {
+        if (res.headersSent) res.destroy()
+        else next(err)
+      })
+  })
+
+  app.delete('/api/projects/:id', (req, res) => {
+    const error = hub.deleteProject(req.params.id)
+    if (error) {
+      res.status(400).json({ error })
+      return
+    }
+    res.json({ ok: true })
   })
 
   app.post('/api/media', (req, res, next) => {
@@ -102,11 +158,35 @@ export async function startServer(options: { port: number; host: string; dataDir
         return
       }
       const fileName = path.basename(file.originalname).slice(0, 180) || 'file'
-      res.json({ url: `/media/${file.filename}`, fileName })
+      const noted = hub.noteUpload(file.filename, fileName, file.size)
+      if ('error' in noted) {
+        fs.rmSync(file.path, { force: true })
+        res.status(400).json({ error: noted.error })
+        return
+      }
+      res.json({ url: noted.asset.src, fileName: noted.asset.fileName, id: noted.asset.id })
     })
   })
 
-  app.use('/media', express.static(mediaDir, { maxAge: 0, etag: true }))
+  app.delete('/api/media/:id', (req, res) => {
+    const error = hub.removeMedia(req.params.id)
+    if (error) {
+      res.status(400).json({ error })
+      return
+    }
+    res.json({ ok: true })
+  })
+
+  let mediaRoot = ''
+  let mediaStatic: express.RequestHandler = (_req, _res, next) => next()
+  app.use('/media', (req, res, next) => {
+    const root = hub.mediaDir()
+    if (root !== mediaRoot) {
+      mediaRoot = root
+      mediaStatic = express.static(root, { maxAge: 0, etag: true })
+    }
+    mediaStatic(req, res, next)
+  })
 
   const distDir = path.join(rootDir, 'dist')
   const indexHtml = path.join(distDir, 'index.html')
@@ -164,6 +244,48 @@ export async function startServer(options: { port: number; host: string; dataDir
       })
     },
   }
+}
+
+async function importUpload(hub: Hub, req: express.Request, res: express.Response, next: express.NextFunction): Promise<void> {
+  const file = req.file
+  if (!file) {
+    res.status(400).json({ error: 'File is required' })
+    return
+  }
+  const prepared = hub.prepareImport()
+  try {
+    const raw = await readImport(file.path, file.originalname, prepared.mediaDir)
+    const info = hub.finishImport(prepared.id, raw)
+    res.json(info)
+  } catch (err) {
+    hub.abortImport(prepared.id)
+    const message = err instanceof Error && !(err instanceof SyntaxError) ? err.message : 'This file is not a SyncLab project'
+    if (!res.headersSent) res.status(400).json({ error: message })
+    else next(err)
+  } finally {
+    fs.rmSync(file.path, { force: true })
+  }
+}
+
+async function readImport(filePath: string, originalName: string, mediaDir: string): Promise<unknown> {
+  const header = Buffer.alloc(4)
+  const handle = await fs.promises.open(filePath, 'r')
+  try {
+    await handle.read(header, 0, 4, 0)
+  } finally {
+    await handle.close()
+  }
+  const zip = header[0] === 0x50 && header[1] === 0x4b
+  if (zip) {
+    const bytes = await extractProjectZip(filePath, mediaDir)
+    return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+  }
+  const ext = path.extname(originalName).toLowerCase()
+  if (ext === '.json' || header[0] === 0x7b || (header[0] === 0xef && header[1] === 0xbb)) {
+    const text = await fs.promises.readFile(filePath, 'utf8')
+    return JSON.parse(text.replace(/^\uFEFF/, ''))
+  }
+  throw new Error('This file is not a SyncLab project')
 }
 
 function invokedDirectly(): boolean {

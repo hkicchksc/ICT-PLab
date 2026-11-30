@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import dgram from 'node:dgram'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createWriteStream } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
@@ -19,6 +20,8 @@ import {
 } from '../shared/protocol'
 import { startServer, type RunningServer } from '../server/index'
 import { decodeOsc, encodeOsc } from '../server/osc'
+import { ProjectLibrary } from '../server/projects'
+import { extractProjectZip, writeZip } from '../server/zip'
 
 function checkLookFolding(): void {
   const image: CueAction = { id: 'i', outputId: 'stage-left', kind: 'image', src: '/media/a.png' }
@@ -252,10 +255,89 @@ function sendOsc(port: number, address: string, args: Parameters<typeof encodeOs
   })
 }
 
+async function checkArchive(): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'synclab-zip-'))
+  try {
+    const media = path.join(dir, 'media')
+    await mkdir(media)
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    await writeFile(path.join(media, 'dot.png'), png)
+    const show = { format: 'synclab-project', version: 1, show: { name: 'Packed', outputs: [], cues: [], library: [] } }
+    const zipPath = path.join(dir, 'packed.synclab.zip')
+    const out = createWriteStream(zipPath)
+    await writeZip(out, [
+      { name: 'synclab-project.json', data: Buffer.from(JSON.stringify(show)) },
+      { name: 'media/dot.png', filePath: path.join(media, 'dot.png') },
+    ])
+    await new Promise<void>((resolve, reject) => {
+      out.on('error', reject)
+      out.end(() => resolve())
+    })
+    const extracted = path.join(dir, 'out')
+    await mkdir(extracted)
+    const json = JSON.parse((await extractProjectZip(zipPath, extracted)).toString('utf8')) as { show: { name: string } }
+    assert.equal(json.show.name, 'Packed')
+    assert.deepEqual(await readFile(path.join(extracted, 'dot.png')), png)
+    console.log('project zip round-trip ok')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function checkProjects(): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'synclab-projects-'))
+  try {
+    await writeFile(
+      path.join(dir, 'show.json'),
+      JSON.stringify({
+        name: 'Legacy',
+        outputs: [{ id: 'stage-left', name: 'Stage Left' }],
+        cues: [
+          {
+            id: 'cue-1',
+            name: 'One',
+            continue: 'manual',
+            actions: [{ id: 'a1', outputId: 'stage-left', kind: 'image', src: '/media/dot.png', fileName: 'Dot.png' }],
+          },
+        ],
+      }),
+    )
+    await mkdir(path.join(dir, 'media'))
+    await writeFile(path.join(dir, 'media', 'dot.png'), Buffer.from('png'))
+    const lib = new ProjectLibrary(dir)
+    assert.equal(lib.data.name, 'Legacy')
+    assert.equal(await readFile(path.join(dir, 'projects', lib.activeId, 'show.json'), 'utf8').then((text) => text.includes('Legacy')), true)
+    const dot = lib.data.library.find((item) => item.src === '/media/dot.png')
+    assert.equal(dot?.fileName, 'Dot.png')
+    assert.equal(dot?.kind, 'image')
+    const second = lib.create('Second')
+    assert.equal(lib.list().length, 2)
+    assert.equal(lib.open(second.id), true)
+    assert.equal(lib.data.name, 'Second')
+    assert.equal(lib.data.library.length, 0)
+    const legacy = lib.list().find((item) => item.name === 'Legacy')
+    assert.ok(legacy)
+    assert.equal(lib.open(legacy.id), true)
+    assert.equal(lib.data.cues[0]?.name, 'One')
+    const removed = lib.remove(second.id)
+    assert.equal(removed.ok, true)
+    const kept = lib.remove(legacy.id)
+    assert.equal(kept.ok, false)
+    console.log('project library and legacy migrate ok')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function main(): Promise<void> {
   checkLookFolding()
   checkPackets()
   checkCueList()
+  await checkArchive()
+  await checkProjects()
   const dir = await mkdtemp(path.join(tmpdir(), 'synclab-'))
   let server: RunningServer | null = null
   const peers: Peer[] = []
@@ -322,7 +404,8 @@ async function main(): Promise<void> {
     assert.equal(audio.since('fire').length, 0, 'a cue leaves outputs it does not mention alone')
     const bars = left.since('fire')[0]
     assert.equal(bars.type === 'fire' ? bars.actions[0].kind : '', 'image')
-    const saved = JSON.parse(await readFile(path.join(dir, 'show.json'), 'utf8')) as {
+    const catalog = JSON.parse(await readFile(path.join(dir, 'projects.json'), 'utf8')) as { activeId: string }
+    const saved = JSON.parse(await readFile(path.join(dir, 'projects', catalog.activeId, 'show.json'), 'utf8')) as {
       standbyCueId: string
       looks: Record<string, { visual?: { src?: string } }>
     }
@@ -443,6 +526,87 @@ async function main(): Promise<void> {
     assert.ok(gap >= 350 && gap < 2000, `auto gap ${gap}`)
     console.log('auto next ok')
 
+    const playSource = await addCueId()
+    const playNext = await addCueId()
+    const playOther = await addCueId()
+    ctl.send({ type: 'addAction', cueId: playSource, outputId: 'stage-left', kind: 'blackout' })
+    ctl.send({ type: 'addAction', cueId: playOther, outputId: 'stage-right', kind: 'blackout' })
+    ctl.send({ type: 'updateCue', cueId: playSource, continue: 'auto', autoAfterMs: 700 })
+    await ctl.until('play chain stored', () => {
+      const cue = ctl.latestState()?.show.cues.find((item) => item.id === playSource)
+      return cue?.continue === 'auto' && (cue.actions.length ?? 0) > 0
+    })
+    ctl.send({ type: 'setStandby', cueId: playSource })
+    await ctl.until('play source standby', () => ctl.latestState()?.live.standbyCueId === playSource && ctl.latestState()?.live.pendingAuto === null)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'go', cueId: playSource })
+    await ctl.until(
+      'auto next is waiting',
+      () => ctl.latestState()?.live.standbyCueId === playNext && ctl.latestState()?.live.pendingAuto?.cueId === playNext,
+    )
+    const heldGoAt = ctl.latestState()?.live.pendingAuto?.goAt
+    ctl.send({ type: 'playCue', cueId: playOther })
+    await right.until('played other cue', () => right.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === playOther))
+    assert.equal(ctl.latestState()?.live.standbyCueId, playNext, 'play leaves standby')
+    assert.equal(ctl.latestState()?.live.pendingAuto?.cueId, playNext, 'play leaves auto next')
+    assert.equal(ctl.latestState()?.live.pendingAuto?.goAt, heldGoAt)
+    assert.equal(right.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === playOther).length, 1)
+    await ctl.until(
+      'auto next still fired',
+      () => ctl.latestState()?.live.standbyCueId === playOther && ctl.latestState()?.live.pendingAuto === null,
+    )
+    assert.equal(right.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === playOther).length, 1, 'auto next does not replay the played cue')
+    console.log('play cue holds standby and auto next')
+
+    ctl.send({ type: 'setStandby', cueId: playSource })
+    await ctl.until('play source standby again', () => ctl.latestState()?.live.standbyCueId === playSource && ctl.latestState()?.live.pendingAuto === null)
+    left.mark()
+    ctl.send({ type: 'go', cueId: playSource })
+    await ctl.until('following cue is queued', () => ctl.latestState()?.live.pendingAuto?.cueId === playNext && ctl.latestState()?.live.standbyCueId === playNext)
+    ctl.send({ type: 'playCue', cueId: playSource })
+    await ctl.until(
+      'play stops the following cue',
+      () => ctl.latestState()?.live.pendingAuto === null && ctl.latestState()?.live.standbyCueId === playNext,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    assert.equal(ctl.latestState()?.live.standbyCueId, playNext, 'play leaves standby on the following cue')
+    assert.equal(ctl.latestState()?.live.pendingAuto, null, 'play does not let the following cue run')
+    assert.equal(left.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === playNext).length, 0)
+    console.log('play does not run the following cue')
+
+    const hold = await addCueId()
+    const holdNext = await addCueId()
+    ctl.send({ type: 'addAction', cueId: hold, outputId: 'stage-left', kind: 'title' })
+    ctl.send({ type: 'updateCue', cueId: hold, continue: 'auto', autoAfterMs: 800 })
+    await ctl.until('stop cue stored', () => {
+      const cue = ctl.latestState()?.show.cues.find((item) => item.id === hold)
+      return cue?.continue === 'auto' && cue.actions.some((action) => action.kind === 'title')
+    })
+    ctl.send({ type: 'setStandby', cueId: hold })
+    await ctl.until('stop cue standby', () => ctl.latestState()?.live.standbyCueId === hold && ctl.latestState()?.live.pendingAuto === null)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'go', cueId: hold })
+    await ctl.until(
+      'stop cue is playing',
+      () =>
+        ctl.latestState()?.live.looks['stage-left']?.cueId === hold &&
+        ctl.latestState()?.live.standbyCueId === holdNext &&
+        ctl.latestState()?.live.pendingAuto?.cueId === holdNext,
+    )
+    ctl.send({ type: 'stopCue', cueId: hold })
+    await ctl.until(
+      'stop cleared the cue',
+      () => ctl.latestState()?.live.looks['stage-left'] == null && ctl.latestState()?.live.pendingAuto === null && ctl.latestState()?.live.standbyCueId === holdNext,
+    )
+    await left.until('screen stopped', () => left.since('panic').length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    assert.equal(right.since('panic').length, 0, 'stop leaves other outputs alone')
+    assert.equal(ctl.latestState()?.live.standbyCueId, holdNext, 'stop leaves standby')
+    assert.equal(ctl.latestState()?.live.pendingAuto, null, 'stop does not let the following cue run')
+    console.log('stop playing cue ok')
+
     ctl.send({ type: 'addAction', cueId: tailId, outputId: 'stage-right', kind: 'blackout' })
     await ctl.until('loop action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === tailId)?.actions.length ?? 0) > 0)
     ctl.send({ type: 'updateCue', cueId: tailId, continue: 'auto', autoAfterMs: 400, loopToCueId: tailId })
@@ -515,6 +679,12 @@ async function main(): Promise<void> {
       await ctl.until('osc output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Lights'))
       const lights = ctl.latestState()?.show.outputs.find((output) => output.name === 'Lights')
       if (!lights) throw new Error('missing lights')
+      ctl.send({ type: 'addOutput', name: 'Spare', kind: 'osc' })
+      await ctl.until('spare output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Spare'))
+      const spare = ctl.latestState()?.show.outputs.find((output) => output.name === 'Spare')
+      if (!spare) throw new Error('missing spare')
+      ctl.send({ type: 'removeOutput', outputId: spare.id })
+      await ctl.until('spare removed', () => !ctl.latestState()?.show.outputs.some((output) => output.id === spare.id))
       ctl.send({ type: 'updateOutput', outputId: lights.id, host: '127.0.0.1', port: udp.port })
       await ctl.until('osc destination', () => ctl.latestState()?.show.outputs.find((output) => output.id === lights.id)?.port === udp.port)
       const oscCue = await addCueId()
@@ -523,6 +693,13 @@ async function main(): Promise<void> {
       assert.equal(ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions.length ?? 0, 0, 'screen media cannot target an OSC output')
       ctl.send({ type: 'addAction', cueId: oscCue, outputId: lights.id, kind: 'osc' })
       await ctl.until('osc action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions.length ?? 0) === 1)
+      ctl.mark()
+      ctl.send({ type: 'removeOutput', outputId: lights.id })
+      await ctl.until('used output rejected', () => ctl.since('rejected').length === 1)
+      const refused = ctl.since('rejected')[0]
+      assert.equal(refused?.type === 'rejected' ? refused.reason : '', 'That output is still used in a cue')
+      assert.ok(ctl.latestState()?.show.outputs.some((output) => output.id === lights.id))
+      assert.equal(ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions.length, 1)
       const oscActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === oscCue)?.actions[0]?.id
       if (!oscActionId) throw new Error('missing osc action')
       ctl.send({
@@ -655,6 +832,21 @@ async function main(): Promise<void> {
     await ctl.until('follow advanced', () => ctl.latestState()?.live.standbyCueId === tailCue && ctl.latestState()?.live.pendingAuto === null)
     console.log('auto-follow ok')
 
+    ctl.send({ type: 'setStandby', cueId: followCue })
+    await ctl.until('follow standby again', () => ctl.latestState()?.live.standbyCueId === followCue && ctl.latestState()?.live.pendingAuto === null)
+    ctl.send({ type: 'go', cueId: followCue })
+    await ctl.until(
+      'follow armed again',
+      () => ctl.latestState()?.live.pendingAuto?.followCueId === followCue && ctl.latestState()?.live.standbyCueId === afterCue,
+    )
+    ctl.send({ type: 'playCue', cueId: followCue })
+    await ctl.until('play drops after this cue', () => ctl.latestState()?.live.pendingAuto === null && ctl.latestState()?.live.standbyCueId === afterCue)
+    left.send({ type: 'ended', cueId: followCue, actionId: followActionId })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(ctl.latestState()?.live.standbyCueId, afterCue, 'play does not run After this cue')
+    assert.equal(ctl.latestState()?.live.pendingAuto, null)
+    console.log('play ignores after this cue')
+
     ctl.send({ type: 'setStandby', cueId: 'cue-bars' })
     await ctl.until('bars standby', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
     ctl.send({ type: 'updateAction', cueId: 'cue-bars', actionId: 'act-bars-l', patch: { fadeOutMs: 400 } })
@@ -730,6 +922,7 @@ async function main(): Promise<void> {
     left.mark()
     await sendOsc(server.oscListen, '/house/bars', [])
     await left.until('osc trigger fired', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
+    await ctl.until('osc cue marked', () => ctl.latestState()?.live.oscCueId === 'cue-bars')
     assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-next', 'osc trigger leaves standby until change standby is checked')
     ctl.send({ type: 'updateCue', cueId: 'cue-bars', oscTriggerStandby: true })
     await ctl.until('change standby stored', () => ctl.latestState()?.show.cues.find((cue) => cue.id === 'cue-bars')?.oscTriggerStandby === true)
@@ -744,18 +937,21 @@ async function main(): Promise<void> {
     await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 0 }])
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'a release does not fire')
+    assert.equal(ctl.latestState()?.live.oscCueId, 'cue-bars', 'a release does not mark another cue')
     left.mark()
     await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
     await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
     await ctl.until('osc go', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-bars', 'holding go does not fire the next cue')
+    assert.equal(ctl.latestState()?.live.oscCueId, 'cue-blackout')
     assert.equal(left.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === 'cue-blackout').length, 1)
 
     left.mark()
     await sendOsc(server.oscListen, '/synclab/cue', [{ type: 's', value: 'Color bars' }])
     await left.until('osc cue by name', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
     await ctl.until('named cue advanced', () => ctl.latestState()?.live.standbyCueId === afterBars)
+    assert.equal(ctl.latestState()?.live.oscCueId, 'cue-bars')
     await sendOsc(server.oscListen, '/synclab/panic', [])
     await ctl.until('osc panic', () => ctl.latestState()?.live.looks['stage-left'] === null && ctl.latestState()?.live.standbyCueId === afterBars)
     console.log('osc cue trigger ok')
@@ -769,9 +965,68 @@ async function main(): Promise<void> {
     assert.equal(ctl.latestState()?.show.cues.length, beforeLock)
     ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
     await ctl.until('standby while locked', () => ctl.latestState()?.live.standbyCueId === 'cue-blackout')
+    ctl.mark()
+    ctl.send({ type: 'undo' })
+    await ctl.until('lock rejects undo', () => ctl.since('rejected').some((msg) => msg.type === 'rejected' && msg.reason === 'Show is locked'))
     ctl.send({ type: 'setLocked', locked: false })
     await ctl.until('show unlocked', () => ctl.latestState()?.show.locked === false)
     console.log('edit lock ok')
+
+    const showName = ctl.latestState()?.show.name
+    assert.ok(showName)
+    ctl.send({ type: 'renameShow', name: 'Undo Check' })
+    await ctl.until('rename for undo', () => ctl.latestState()?.show.name === 'Undo Check' && ctl.latestState()?.live.canUndo === true && ctl.latestState()?.live.canRedo === false)
+    ctl.send({ type: 'undo' })
+    await ctl.until('undo rename', () => ctl.latestState()?.show.name === showName && ctl.latestState()?.live.canRedo === true)
+    ctl.send({ type: 'redo' })
+    await ctl.until('redo rename', () => ctl.latestState()?.show.name === 'Undo Check' && ctl.latestState()?.live.canUndo === true)
+    ctl.send({ type: 'undo' })
+    await ctl.until('undo restored', () => ctl.latestState()?.show.name === showName && ctl.latestState()?.live.canRedo === true)
+    console.log('undo redo ok')
+
+    const activeId = ctl.latestState()?.live.activeProjectId
+    assert.ok(activeId)
+    assert.ok(ctl.latestState()?.show.library.some((item) => item.fileName === 'dot.png'))
+    const exported = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}/export`)
+    assert.equal(exported.status, 200)
+    assert.match(exported.headers.get('content-disposition') ?? '', /synclab\.zip/)
+    const zipBytes = new Uint8Array(await exported.arrayBuffer())
+    const importForm = new FormData()
+    importForm.append('file', new Blob([zipBytes]), 'evening.synclab.zip')
+    const imported = await fetch(`http://127.0.0.1:${server.port}/api/projects/import`, { method: 'POST', body: importForm })
+    const importedBody = await imported.text()
+    assert.equal(imported.status, 200, importedBody)
+    await ctl.until('imported project', () => ctl.latestState()?.live.activeProjectId !== activeId && ctl.latestState()?.show.name === 'Evening')
+    const importedId = ctl.latestState()?.live.activeProjectId
+    const importedMedia = ctl.latestState()?.show.library.find((item) => item.fileName === 'dot.png')
+    assert.ok(importedId && importedMedia)
+    const mediaRes = await fetch(`http://127.0.0.1:${server.port}${importedMedia.src}`)
+    assert.equal(mediaRes.status, 200)
+    const createdRes = await fetch(`http://127.0.0.1:${server.port}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Matinee' }),
+    })
+    assert.equal(createdRes.status, 200)
+    await ctl.until('created project', () => ctl.latestState()?.show.name === 'Matinee')
+    const createdId = ctl.latestState()?.live.activeProjectId
+    assert.ok(createdId && createdId !== importedId)
+    const back = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}/open`, { method: 'POST' })
+    assert.equal(back.status, 200)
+    await ctl.until('back to original', () => {
+      const state = ctl.latestState()
+      return state?.live.activeProjectId === activeId && (state?.show.cues.some((cue) => cue.id === 'cue-blackout') ?? false)
+    })
+    assert.equal(ctl.latestState()?.live.canRedo, true, 'undo history stays with the project')
+    const deletedNew = await fetch(`http://127.0.0.1:${server.port}/api/projects/${createdId}`, { method: 'DELETE' })
+    assert.equal(deletedNew.status, 200)
+    await ctl.until('new project gone', () => !ctl.latestState()?.live.projects.some((item) => item.id === createdId))
+    const deletedImport = await fetch(`http://127.0.0.1:${server.port}/api/projects/${importedId}`, { method: 'DELETE' })
+    assert.equal(deletedImport.status, 200)
+    await ctl.until('one project left', () => ctl.latestState()?.live.projects.length === 1)
+    const kept = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}`, { method: 'DELETE' })
+    assert.equal(kept.status, 400)
+    console.log('projects, library, and export ok')
     console.log('verify-sync: ok')
   } finally {
     for (const peer of peers) peer.close()

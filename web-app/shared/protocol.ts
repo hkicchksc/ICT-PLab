@@ -93,12 +93,30 @@ export interface Cue {
   actions: CueAction[]
 }
 
+export type LibraryKind = 'image' | 'video' | 'audio'
+
+/** A file stored with one project. Cues point at `src` and can share one asset. */
+export interface MediaAsset {
+  id: string
+  fileName: string
+  src: string
+  kind: LibraryKind
+  bytes: number
+}
+
+export interface ProjectInfo {
+  id: string
+  name: string
+}
+
 export interface ShowFile {
   name: string
   /** Edits are rejected. GO, standby, fade, and panic still work. */
   locked?: boolean
   outputs: OutputDef[]
   cues: Cue[]
+  /** Files uploaded for this project. Older show files omit this and start empty. */
+  library: MediaAsset[]
 }
 
 /** What one output machine should be showing after the cues that targeted it. */
@@ -146,8 +164,14 @@ export interface LiveSnapshot {
   midiPorts: string[]
   /** UDP port that accepts cue triggers. 0 means the listener is not bound. */
   oscListen: number
+  /** The cue an incoming OSC message last fired. Null until OSC fires one. */
+  oscCueId: string | null
   /** Server time when an Esc fade finishes and the screens go black. */
   fadingUntil: number | null
+  projects: ProjectInfo[]
+  activeProjectId: string
+  canUndo: boolean
+  canRedo: boolean
 }
 
 export interface ActionPatch {
@@ -176,6 +200,8 @@ export type ClientMessage =
   | { type: 'rename'; name: string }
   | { type: 'renameShow'; name: string }
   | { type: 'go'; cueId: string }
+  | { type: 'playCue'; cueId: string }
+  | { type: 'stopCue'; cueId: string }
   | { type: 'panic' }
   | { type: 'fadeStop' }
   | { type: 'setStandby'; cueId: string }
@@ -213,6 +239,8 @@ export type ClientMessage =
   | { type: 'addAction'; cueId: string; outputId: string; kind: MediaKind }
   | { type: 'updateAction'; cueId: string; actionId: string; patch: ActionPatch }
   | { type: 'removeAction'; cueId: string; actionId: string }
+  | { type: 'undo' }
+  | { type: 'redo' }
 
 export type ServerMessage =
   | { type: 'state'; show: ShowFile; live: LiveSnapshot; serverNow: number }
@@ -580,6 +608,8 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       return msg
     }
     case 'go':
+    case 'playCue':
+    case 'stopCue':
     case 'setStandby':
     case 'deleteCue':
     case 'removeOutput': {
@@ -591,12 +621,16 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       }
       if (!cueId) return null
       if (value.type === 'go') return { type: 'go', cueId }
+      if (value.type === 'playCue') return { type: 'playCue', cueId }
+      if (value.type === 'stopCue') return { type: 'stopCue', cueId }
       if (value.type === 'setStandby') return { type: 'setStandby', cueId }
       return { type: 'deleteCue', cueId }
     }
     case 'panic':
     case 'fadeStop':
     case 'addCue':
+    case 'undo':
+    case 'redo':
       return { type: value.type }
     case 'setLocked':
       if (typeof value.locked !== 'boolean') return null

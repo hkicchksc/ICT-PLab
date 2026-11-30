@@ -88,7 +88,7 @@ The controller and the output pages are then both served on port **8788**.
 | --- | --- | --- |
 | `PORT` | `8788` | HTTP and WebSocket port |
 | `HOST` | `0.0.0.0` | Bind address |
-| `DATA_DIR` | `web-app/data` | Directory for `show.json` and `media/` |
+| `DATA_DIR` | `web-app/data` | Directory for `projects.json`, each project's `show.json`, and its `media/` |
 | `OSC_LISTEN` | `9040` | UDP port that fires cues. `0` turns the listener off |
 
 ## Using a show
@@ -96,12 +96,20 @@ The controller and the output pages are then both served on port **8788**.
 1. Open the controller and set your name in the top bar.
 2. Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen.
 3. Add cues. In the inspector, add an action, pick the output and the kind, then upload a file or paste a web URL. Image, video, and audio uploads are limited to 1 GB. Accepted extensions: png, jpg, jpeg, gif, webp, svg, bmp, mp4, webm, mov, m4v, mp3, wav, ogg, m4a, aac, flac.
-4. Select the standby cue. **GO** or **Space** fires it. The first of two simultaneous GO presses wins; the other is ignored.
+4. Select the standby cue. **GO** or **Space** fires it. The first of two simultaneous GO presses wins; the other is ignored. **Undo** and **Redo** (Ctrl+Z and Ctrl+Y) step through cue, output, and library edits. GO, standby, panic, and the lock are left as they are. A file removed from the library can come back until a later edit drops that step.
 5. **Panic** blacks out every output and stops audio without moving standby.
 
-The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
+## Projects
 
-Uploads are written to `web-app/data/media/` and referenced from `web-app/data/show.json`. That directory is the whole show: copy it to move a show to another machine.
+**Projects** in the top bar lists every show on this server. **New project** starts another cue list. Opening one stops the outputs, then they catch up to that project's saved look. The show name is the project name.
+
+**Export** downloads a `.synclab.zip` of the open project: the cue list plus every file in its library. **Import** adds that zip (or a `show.json` on its own) as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.
+
+Each project has a **Library** under the outputs. Add a file there, or upload it from a cue. An image, video, or audio action can then pick that file again, so two cues share one copy. A file that is still on a cue, or still on stage, stays until you take it off.
+
+Uploads for the open project are stored in `web-app/data/projects/<id>/media/` and the cue list in `show.json` beside it. `web-app/data/projects.json` remembers which project is open. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
+
+The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
 
 ## Layout
 
@@ -110,7 +118,7 @@ web-app/
   server/     HTTP, WebSocket, show store, media upload
   shared/     Message and cue types used by the server and both UIs
   web/        Vite + React controller (/) and output (/out/:id)
-  data/       show.json and uploaded media
+  data/       projects.json, and one folder per project with show.json and media
 docker-compose.yml
 ```
 

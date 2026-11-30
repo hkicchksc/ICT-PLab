@@ -17,6 +17,7 @@ import {
   type Cue,
   type CueAction,
   type LiveSnapshot,
+  type MediaAsset,
   type MediaKind,
   type OscArg,
   type OutputDef,
@@ -38,7 +39,8 @@ import {
 } from '../shared/cue-list'
 import { MidiBus } from './midi'
 import { acceptOscPress, OscListener, OscSender, type OscInArg } from './osc'
-import { readCueList, type ShowStore } from './store'
+import { type ProjectLibrary } from './projects'
+import { readCueList } from './store'
 
 const EDIT_TYPES = new Set<ClientMessage['type']>([
   'renameShow',
@@ -59,7 +61,24 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
   'addAction',
   'updateAction',
   'removeAction',
+  'undo',
+  'redo',
 ])
+
+const HISTORY_LIMIT = 100
+
+interface ShowEdit {
+  name: string
+  outputs: OutputDef[]
+  cues: Cue[]
+  library: MediaAsset[]
+}
+
+interface EditHistory {
+  undo: ShowEdit[]
+  redo: ShowEdit[]
+  mark: string
+}
 
 interface SocketLike {
   send(data: string): void
@@ -83,17 +102,21 @@ export class Hub {
   private fadeTimer: ReturnType<typeof setTimeout> | null = null
   private fadingUntil: number | null = null
   private pendingAuto: PendingAuto | null = null
-  private readonly deviceTimers = new Set<ReturnType<typeof setTimeout>>()
+  private readonly deviceJobs: { timer: ReturnType<typeof setTimeout>; cueId: string }[] = []
   private readonly sent = new Map<string, string>()
   private readonly osc = new OscSender()
   private readonly oscIn = new OscListener((address, args) => this.onOsc(address, args))
   private readonly oscGap = new Map<string, number>()
   private readonly oscHeld = new Map<string, boolean>()
+  private oscCueId: string | null = null
+  /** Cues started with play or stop. Their "After this cue" action must not run. */
+  private readonly soloPlay = new Set<string>()
   private readonly midi = new MidiBus()
   private midiPorts: string[] = []
   private midiWatch: ReturnType<typeof setInterval> | null = null
+  private readonly histories = new Map<string, EditHistory>()
 
-  constructor(private readonly store: ShowStore) {
+  constructor(private readonly store: ProjectLibrary) {
     this.midiPorts = this.midi.list()
     this.syncMidiPorts()
     this.midiWatch = setInterval(() => {
@@ -104,6 +127,8 @@ export class Hub {
       this.broadcastState()
     }, 2000)
     this.midiWatch.unref()
+    this.noteProject()
+    this.sweepMedia()
   }
 
   dispose(): void {
@@ -183,6 +208,12 @@ export class Hub {
       case 'go':
         this.go(msg.cueId)
         return
+      case 'playCue':
+        this.playCueOnly(msg.cueId)
+        return
+      case 'stopCue':
+        this.stopCue(msg.cueId)
+        return
       case 'panic':
         this.panic()
         return
@@ -194,6 +225,12 @@ export class Hub {
         return
       case 'setLocked':
         this.setLocked(msg.locked)
+        return
+      case 'undo':
+        this.undo()
+        return
+      case 'redo':
+        this.redo()
         return
       case 'setStandby':
         this.setStandby(msg.cueId)
@@ -218,9 +255,11 @@ export class Hub {
         this.commit()
         return
       }
-      case 'removeOutput':
-        this.removeOutput(msg.outputId)
+      case 'removeOutput': {
+        const reason = this.removeOutput(msg.outputId)
+        if (reason) this.reject(conn, reason)
         return
+      }
       case 'addCue':
         this.addCue()
         return
@@ -295,6 +334,7 @@ export class Hub {
     }
     const index = this.data.cues.findIndex((cue) => cue.id === cueId)
     if (index < 0) return
+    this.soloPlay.delete(cueId)
     // A GO while a follow is already waiting fires that cue and stops the chain.
     const interrupted = scheduledGoAt === undefined && this.pendingAuto !== null
     this.clearAuto()
@@ -314,15 +354,46 @@ export class Hub {
     this.commit({ arm: true })
   }
 
-  /** Fire this cue's actions and leave the standby cue where it is. */
+  /** Fire this cue's actions. Standby stays put, and After this cue does not run. */
   private playCueOnly(cueId: string): void {
     const cue = this.cue(cueId)
     if (!cue) return
+    const index = this.data.cues.findIndex((item) => item.id === cueId)
+    this.soloPlay.add(cueId)
+    const blocksNext = this.pendingIsAfter(cueId, index)
+    if (blocksNext) this.clearAuto()
     this.clearFade()
     const goAt = Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
     const fired = this.dispatchCue(cue, goAt)
     console.log(`GO "${cue.name}" standby held -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
-    this.commit()
+    this.commit({ arm: blocksNext })
+  }
+
+  /** Cut this cue's outputs. Standby stays put, and After this cue does not run. */
+  private stopCue(cueId: string): void {
+    const cue = this.cue(cueId)
+    if (!cue) return
+    const outputIds = Object.entries(this.data.looks)
+      .filter(([, look]) => look?.cueId === cueId)
+      .map(([outputId]) => outputId)
+    if (!outputIds.length) return
+    const index = this.data.cues.findIndex((item) => item.id === cueId)
+    this.soloPlay.add(cueId)
+    const blocksNext = this.pendingIsAfter(cueId, index)
+    if (blocksNext) this.clearAuto()
+    this.clearDeviceTimers(cueId)
+    for (const outputId of outputIds) {
+      delete this.data.looks[outputId]
+      this.sent.delete(outputId)
+      const output = this.data.outputs.find((item) => item.id === outputId)
+      if (!output) continue
+      if (outputKindOf(output) === 'screen') this.sendOutput(outputId, { type: 'panic' })
+      else if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) {
+        for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
+      }
+    }
+    console.log(`STOP "${cue.name}"`)
+    this.commit({ arm: true })
   }
 
   private dispatchCue(cue: Cue, goAt: number): string[] {
@@ -342,11 +413,11 @@ export class Hub {
       fired.push(output.name)
       const kind = outputKindOf(output)
       if (kind === 'osc') {
-        this.fireOsc(output, actions, goAt)
+        this.fireOsc(cue.id, output, actions, goAt)
         continue
       }
       if (kind === 'midi') {
-        this.fireMidi(output, actions, goAt)
+        this.fireMidi(cue.id, output, actions, goAt)
         continue
       }
       const next = reduceLook(this.data.looks[outputId] ?? null, cue.id, goAt, actions)
@@ -424,6 +495,7 @@ export class Hub {
 
   private ended(conn: Conn, msg: Extract<ClientMessage, { type: 'ended' }>): void {
     if (conn.role !== 'output' || !conn.outputId) return
+    if (this.soloPlay.has(msg.cueId)) return
     const pending = this.pendingAuto
     if (!pending?.followCueId || pending.followCueId !== msg.cueId || pending.followActionId !== msg.actionId) return
     const action = this.cue(pending.followCueId)?.actions.find((item) => item.id === msg.actionId)
@@ -550,6 +622,7 @@ export class Hub {
       const cueId = this.data.standbyCueId
       if (!cueId) return
       console.log(`OSC ${path} GO`)
+      this.oscCueId = cueId
       this.go(cueId)
       return
     }
@@ -563,6 +636,7 @@ export class Hub {
     if (fromPath) {
       if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
       console.log(`OSC ${path} "${fromPath.name}"`)
+      this.oscCueId = fromPath.id
       this.fireCue(fromPath.id)
       return
     }
@@ -571,6 +645,7 @@ export class Hub {
       const cue = cueFromOscArgs(this.data.cues, args)
       if (!cue) return
       console.log(`OSC ${path} "${cue.name}"`)
+      this.oscCueId = cue.id
       this.fireCue(cue.id)
       return
     }
@@ -578,6 +653,7 @@ export class Hub {
     if (!custom) return
     if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
     console.log(`OSC ${path} "${custom.name}"`)
+    this.oscCueId = custom.id
     if (custom.oscTriggerStandby) this.fireCue(custom.id)
     else this.playCueOnly(custom.id)
   }
@@ -721,13 +797,15 @@ export class Hub {
     this.commit({ arm: true })
   }
 
-  private removeOutput(outputId: string): void {
-    if (!this.data.outputs.some((output) => output.id === outputId)) return
+  private removeOutput(outputId: string): string | null {
+    if (!this.data.outputs.some((output) => output.id === outputId)) return null
+    const used = this.data.cues.some((cue) => cue.actions.some((action) => action.outputId === outputId))
+    if (used) return 'That output is still used in a cue'
     this.data.outputs = this.data.outputs.filter((output) => output.id !== outputId)
     delete this.data.looks[outputId]
     this.sent.delete(outputId)
-    for (const cue of this.data.cues) cue.actions = cue.actions.filter((action) => action.outputId !== outputId)
     this.commit({ arm: true })
+    return null
   }
 
   private applyKindDefaults(action: CueAction, kind: MediaKind = action.kind): void {
@@ -768,7 +846,7 @@ export class Hub {
     }
   }
 
-  private fireOsc(output: OutputDef, actions: CueAction[], goAt: number): void {
+  private fireOsc(cueId: string, output: OutputDef, actions: CueAction[], goAt: number): void {
     this.sent.set(output.id, actions.map(actionSummary).join(' · '))
     const host = output.host
     const port = output.port
@@ -778,12 +856,12 @@ export class Hub {
       const args: OscArg[] = (action.oscArgs ?? []).map((arg) => ({ ...arg }))
       return [{ address: action.oscAddress, args }]
     })
-    this.atGo(goAt, () => {
+    this.atGo(cueId, goAt, () => {
       for (const job of jobs) this.osc.send(host, port, job.address, job.args)
     })
   }
 
-  private fireMidi(output: OutputDef, actions: CueAction[], goAt: number): void {
+  private fireMidi(cueId: string, output: OutputDef, actions: CueAction[], goAt: number): void {
     this.sent.set(output.id, actions.map(actionSummary).join(' · '))
     const portName = output.midiPort
     if (!portName) return
@@ -791,27 +869,36 @@ export class Hub {
       const bytes = midiBytes(action)
       return bytes ? [bytes] : []
     })
-    this.atGo(goAt, () => {
+    this.atGo(cueId, goAt, () => {
       for (const message of messages) this.midi.send(portName, message)
     })
   }
 
-  private atGo(goAt: number, run: () => void): void {
+  private atGo(cueId: string, goAt: number, run: () => void): void {
     const delay = goAt - Date.now()
     if (delay <= 0) {
       run()
       return
     }
-    const timer = setTimeout(() => {
-      this.deviceTimers.delete(timer)
+    const job = { cueId, timer: setTimeout(() => {
+      const index = this.deviceJobs.indexOf(job)
+      if (index >= 0) this.deviceJobs.splice(index, 1)
       run()
-    }, delay)
-    this.deviceTimers.add(timer)
+    }, delay) }
+    this.deviceJobs.push(job)
   }
 
-  private clearDeviceTimers(): void {
-    for (const timer of this.deviceTimers) clearTimeout(timer)
-    this.deviceTimers.clear()
+  private clearDeviceTimers(cueId?: string): void {
+    const keep: { timer: ReturnType<typeof setTimeout>; cueId: string }[] = []
+    for (const job of this.deviceJobs) {
+      if (cueId && job.cueId !== cueId) {
+        keep.push(job)
+        continue
+      }
+      clearTimeout(job.timer)
+    }
+    this.deviceJobs.length = 0
+    if (keep.length) this.deviceJobs.push(...keep)
   }
 
   private syncMidiPorts(): void {
@@ -824,6 +911,16 @@ export class Hub {
 
   private cue(cueId: string) {
     return this.data.cues.find((cue) => cue.id === cueId)
+  }
+
+  /** True when a queued auto or follow would run this cue or a cue after it. */
+  private pendingIsAfter(cueId: string, index: number): boolean {
+    const pending = this.pendingAuto
+    if (!pending) return false
+    if (pending.followCueId === cueId || pending.cueId === cueId) return true
+    if (index < 0) return false
+    const pendingAt = this.data.cues.findIndex((item) => item.id === pending.cueId)
+    return pendingAt > index
   }
 
   private successorId(cue: Cue, index: number): string | null {
@@ -897,12 +994,115 @@ export class Hub {
     for (const conn of this.conns) this.sendArm(conn)
   }
 
-  private commit(options: { arm?: boolean } = {}): void {
+  private commit(options: { arm?: boolean; history?: boolean } = {}): void {
+    if (options.history !== false) this.rememberEdit()
     this.revision += 1
     this.store.save()
     this.syncMidiPorts()
     if (options.arm) this.armAll()
     this.broadcastState()
+  }
+
+  private noteProject(): void {
+    const id = this.store.activeId
+    const key = JSON.stringify(this.editSnapshot())
+    const existing = this.histories.get(id)
+    if (!existing) {
+      this.histories.set(id, { undo: [], redo: [], mark: key })
+      return
+    }
+    if (existing.undo.length === 0 && existing.redo.length === 0) existing.mark = key
+  }
+
+  private editSnapshot(): ShowEdit {
+    return {
+      name: this.data.name,
+      outputs: structuredClone(this.data.outputs),
+      cues: structuredClone(this.data.cues),
+      library: structuredClone(this.data.library),
+    }
+  }
+
+  private rememberEdit(): void {
+    const hist = this.histories.get(this.store.activeId)
+    if (!hist) return
+    const next = this.editSnapshot()
+    const key = JSON.stringify(next)
+    if (key === hist.mark) return
+    hist.undo.push(JSON.parse(hist.mark) as ShowEdit)
+    const forgot = hist.redo.length > 0 || hist.undo.length > HISTORY_LIMIT
+    hist.redo = []
+    if (hist.undo.length > HISTORY_LIMIT) hist.undo.splice(0, hist.undo.length - HISTORY_LIMIT)
+    hist.mark = key
+    if (forgot) this.sweepMedia()
+  }
+
+  private undo(): void {
+    const hist = this.histories.get(this.store.activeId)
+    const prev = hist?.undo.pop()
+    if (!hist || !prev) return
+    hist.redo.push(this.editSnapshot())
+    this.applyEdit(prev)
+    hist.mark = JSON.stringify(this.editSnapshot())
+    this.sweepMedia()
+    this.commit({ arm: true, history: false })
+  }
+
+  private redo(): void {
+    const hist = this.histories.get(this.store.activeId)
+    const next = hist?.redo.pop()
+    if (!hist || !next) return
+    hist.undo.push(this.editSnapshot())
+    this.applyEdit(next)
+    hist.mark = JSON.stringify(this.editSnapshot())
+    this.sweepMedia()
+    this.commit({ arm: true, history: false })
+  }
+
+  private applyEdit(edit: ShowEdit): void {
+    const next = structuredClone(edit)
+    this.data.name = next.name
+    this.data.outputs = next.outputs
+    this.data.cues = next.cues
+    this.data.library = next.library
+    if (!this.data.cues.some((cue) => cue.id === this.data.standbyCueId)) {
+      this.data.standbyCueId = this.data.cues[0]?.id ?? null
+    }
+    for (const outputId of Object.keys(this.data.looks)) {
+      if (!this.data.outputs.some((output) => output.id === outputId)) delete this.data.looks[outputId]
+    }
+    const srcs = new Set<string>()
+    this.collectSrcs(next, srcs)
+    this.collectLookSrcs(srcs)
+    this.store.restoreParked(srcs)
+  }
+
+  private collectSrcs(edit: ShowEdit, into: Set<string>): void {
+    for (const asset of edit.library) if (asset.src.startsWith('/media/')) into.add(asset.src)
+    for (const cue of edit.cues) {
+      for (const action of cue.actions) {
+        if (action.src?.startsWith('/media/')) into.add(action.src)
+      }
+    }
+  }
+
+  private collectLookSrcs(into: Set<string>): void {
+    for (const look of Object.values(this.data.looks)) {
+      if (look?.visual?.src?.startsWith('/media/')) into.add(look.visual.src)
+      if (look?.audio?.src?.startsWith('/media/')) into.add(look.audio.src)
+    }
+  }
+
+  private sweepMedia(): void {
+    const hist = this.histories.get(this.store.activeId)
+    const keep = new Set<string>()
+    this.collectSrcs(this.editSnapshot(), keep)
+    if (hist) {
+      for (const edit of hist.undo) this.collectSrcs(edit, keep)
+      for (const edit of hist.redo) this.collectSrcs(edit, keep)
+    }
+    this.collectLookSrcs(keep)
+    this.store.sweepParked(keep)
   }
 
   private armState(outputId: string): ArmState {
@@ -924,11 +1124,123 @@ export class Hub {
     return ready ? 'armed' : 'loading'
   }
 
+  openProject(id: string): boolean {
+    if (!this.store.list().some((item) => item.id === id)) return false
+    if (id === this.store.activeId) return true
+    this.stopOutputs()
+    if (!this.store.open(id)) return false
+    this.noteProject()
+    this.pushLooks()
+    return true
+  }
+
+  createProject(name?: string): { id: string; name: string } {
+    const info = this.store.create(name)
+    this.openProject(info.id)
+    return info
+  }
+
+  deleteProject(id: string): string | null {
+    if (this.store.list().length <= 1) return 'Keep at least one project'
+    const active = this.store.activeId === id
+    if (active) this.stopOutputs()
+    const result = this.store.remove(id)
+    if (!result.ok) return result.error
+    this.histories.delete(id)
+    if (result.switched) {
+      this.noteProject()
+      this.pushLooks()
+    } else this.publish()
+    return null
+  }
+
+  noteUpload(storedName: string, fileName: string, bytes: number): { asset: MediaAsset } | { error: string } {
+    if (this.data.locked) return { error: 'Show is locked' }
+    const asset = this.store.addMedia(storedName, fileName, bytes)
+    if (!asset) return { error: 'Use an image, video, or audio file' }
+    this.publish()
+    return { asset }
+  }
+
+  removeMedia(id: string): string | null {
+    if (this.data.locked) return 'Show is locked'
+    const error = this.store.removeMedia(id)
+    if (error) return error
+    this.publish()
+    return null
+  }
+
+  prepareImport(): { id: string; mediaDir: string } {
+    return this.store.prepareImport()
+  }
+
+  abortImport(id: string): void {
+    this.store.abortImport(id)
+  }
+
+  finishImport(id: string, raw: unknown): { id: string; name: string } {
+    const info = this.store.commitImport(id, raw)
+    this.openProject(info.id)
+    return info
+  }
+
+  exportBundle(id: string): { downloadName: string; entries: { name: string; filePath?: string; data?: Buffer }[] } | null {
+    return this.store.exportBundle(id)
+  }
+
+  mediaDir(): string {
+    return this.store.mediaDir()
+  }
+
+  private stopOutputs(): void {
+    this.clearAuto()
+    this.clearFade()
+    this.clearDeviceTimers()
+    this.sent.clear()
+    this.pendingAuto = null
+    this.oscCueId = null
+    this.fadingUntil = null
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
+      for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
+    }
+    for (const conn of this.conns) {
+      conn.armCueId = null
+      conn.armReady = false
+      if (conn.role === 'output') this.send(conn, { type: 'panic' })
+    }
+  }
+
+  /** Publish the new cue list, then point each output at that project's look. */
+  private pushLooks(): void {
+    this.revision += 1
+    this.broadcastState()
+    for (const conn of this.conns) {
+      if (conn.role !== 'output' || !conn.outputId) continue
+      if (this.data.outputs.some((output) => output.id === conn.outputId)) {
+        this.send(conn, { type: 'sync', look: this.data.looks[conn.outputId] ?? null })
+      }
+      this.sendArm(conn)
+    }
+  }
+
+  private publish(): void {
+    this.rememberEdit()
+    this.revision += 1
+    this.broadcastState()
+  }
+
   snapshot(): { show: ShowFile; live: LiveSnapshot } {
     const looks: Record<string, OutputLook | null> = {}
     for (const output of this.data.outputs) looks[output.id] = this.data.looks[output.id] ?? null
     return {
-      show: { name: this.data.name, locked: !!this.data.locked, outputs: this.data.outputs, cues: this.data.cues },
+      show: {
+        name: this.data.name,
+        locked: !!this.data.locked,
+        outputs: this.data.outputs,
+        cues: this.data.cues,
+        library: this.data.library,
+      },
       live: {
         revision: this.revision,
         standbyCueId: this.data.standbyCueId,
@@ -945,7 +1257,12 @@ export class Hub {
         sent: Object.fromEntries(this.data.outputs.map((output) => [output.id, this.sent.get(output.id) ?? null])),
         midiPorts: this.midiPorts,
         oscListen: this.oscIn.port,
+        oscCueId: this.data.cues.some((cue) => cue.id === this.oscCueId) ? this.oscCueId : null,
         fadingUntil: this.fadingUntil,
+        projects: this.store.list(),
+        activeProjectId: this.store.activeId,
+        canUndo: (this.histories.get(this.store.activeId)?.undo.length ?? 0) > 0,
+        canRedo: (this.histories.get(this.store.activeId)?.redo.length ?? 0) > 0,
       },
     }
   }

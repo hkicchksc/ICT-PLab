@@ -19,6 +19,7 @@ import {
   type CueAction,
   type CueContinue,
   type LiveSnapshot,
+  type MediaAsset,
   type MediaKind,
   type MidiMessageKind,
   type OscArg,
@@ -127,6 +128,66 @@ function acceptFor(kind: MediaKind): string {
   return ''
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+}
+
+function cueIsPlaying(cueId: string, looks: LiveSnapshot['looks'] | undefined): boolean {
+  if (!looks) return false
+  return Object.values(looks).some((look) => look?.cueId === cueId)
+}
+
+function outputCueUses(cues: Cue[], outputId: string): number {
+  let count = 0
+  for (const cue of cues) for (const action of cue.actions) if (action.outputId === outputId) count += 1
+  return count
+}
+
+function mediaUses(cues: Cue[], looks: LiveSnapshot['looks'] | undefined, src: string): number {
+  let count = 0
+  for (const cue of cues) for (const action of cue.actions) if (action.src === src) count += 1
+  for (const look of Object.values(looks ?? {})) {
+    if (!look) continue
+    if (look.visual?.src === src) count += 1
+    if (look.audio?.src === src) count += 1
+  }
+  return count
+}
+
+function confirmCueDelete(cues: Cue[], ids: string[]): boolean {
+  const targets = cues.filter((cue) => ids.includes(cue.id))
+  if (!targets.length) return false
+  if (targets.length === 1) {
+    const cue = targets[0]
+    if (cue.role === 'group') {
+      const kids = cues.filter((item) => item.parentId === cue.id).length
+      const detail = kids === 0 ? '' : kids === 1 ? ' The cue inside it is deleted too.' : ` The ${kids} cues inside it are deleted too.`
+      return window.confirm(`Delete group "${cue.name}"?${detail}`)
+    }
+    return window.confirm(`Delete cue "${cue.name}"?`)
+  }
+  const selected = new Set(ids)
+  let buried = 0
+  for (const cue of cues) {
+    if (cue.role !== 'group' || !selected.has(cue.id)) continue
+    for (const child of cues) if (child.parentId === cue.id && !selected.has(child.id)) buried += 1
+  }
+  const detail = buried ? ' Cues inside a selected group are deleted too.' : ''
+  return window.confirm(`Delete ${targets.length} cues?${detail}`)
+}
+
+async function errorText(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: string }
+    return body.error || fallback
+  } catch {
+    return fallback
+  }
+}
+
 function normalizePage(value: string): string | null {
   const trimmed = value.trim()
   if (!trimmed) return ''
@@ -158,6 +219,7 @@ export function ControllerApp() {
   const [draggingIds, setDraggingIds] = useState<string[]>([])
   const [dropTarget, setDropTarget] = useState<{ id: string; placement: CuePlacement } | null>(null)
   const draggingIdsRef = useRef<string[]>([])
+  const projectMenuRef = useRef<HTMLDetailsElement>(null)
   const [cueMenu, setCueMenu] = useState<{ cueId: string; x: number; y: number } | null>(null)
 
   const send = useCallback((msg: Parameters<ShowSocket['send']>[0]) => {
@@ -325,13 +387,16 @@ export function ControllerApp() {
     send({ type: 'ungroupCues', cueIds: ids })
   }, [chosenIds, send, show])
 
-  const deleteSelected = useCallback(() => {
-    if (!show || show.locked) return
-    const ids = chosenIds()
-    if (!ids.length) return
+  const deleteCues = useCallback((ids: string[]) => {
+    if (!show || show.locked || !ids.length) return
+    if (!confirmCueDelete(show.cues, ids)) return
     if (ids.length === 1) send({ type: 'deleteCue', cueId: ids[0] })
     else send({ type: 'deleteCues', cueIds: ids })
-  }, [chosenIds, send, show])
+  }, [send, show])
+
+  const deleteSelected = useCallback(() => {
+    deleteCues(chosenIds())
+  }, [chosenIds, deleteCues])
 
   const clearDrag = useCallback(() => {
     draggingIdsRef.current = []
@@ -430,6 +495,16 @@ export function ControllerApp() {
     [selectedId],
   )
 
+  const undoShow = useCallback(() => {
+    if (show?.locked || !live?.canUndo) return
+    send({ type: 'undo' })
+  }, [live?.canUndo, send, show?.locked])
+
+  const redoShow = useCallback(() => {
+    if (show?.locked || !live?.canRedo) return
+    send({ type: 'redo' })
+  }, [live?.canRedo, send, show?.locked])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.code === 'Escape' && !event.repeat && cueMenu) {
@@ -438,8 +513,19 @@ export function ControllerApp() {
         return
       }
       const target = event.target as HTMLElement | null
-      if (target?.closest('input, textarea, select, .field-name')) return
+      if (target?.closest('input, textarea, select, button, a, .field-name')) return
       const key = event.key.toLowerCase()
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'z') {
+        event.preventDefault()
+        if (event.shiftKey) redoShow()
+        else undoShow()
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'y') {
+        event.preventDefault()
+        redoShow()
+        return
+      }
       if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'c') {
         event.preventDefault()
         copyCues()
@@ -471,7 +557,7 @@ export function ControllerApp() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [copyCues, cueMenu, deleteSelected, fadeOrCut, go, groupSelected, pasteCues])
+  }, [copyCues, cueMenu, deleteSelected, fadeOrCut, go, groupSelected, pasteCues, redoShow, undoShow])
 
   const targetIds = new Set(standby && show ? actionsOf(show.cues, standby).map((action) => action.outputId) : [])
   const nameOf = (outputId: string) => show?.outputs.find((output) => output.id === outputId)?.name ?? outputId
@@ -508,6 +594,74 @@ export function ControllerApp() {
     } finally {
       setUploadingId(null)
     }
+  }
+
+  function closeProjects() {
+    projectMenuRef.current?.removeAttribute('open')
+  }
+
+  async function createProject() {
+    const response = await fetch('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    if (!response.ok) setError(await errorText(response, 'Could not create a project'))
+  }
+
+  async function openProject(id: string) {
+    if (id === live?.activeProjectId) return
+    const response = await fetch(`/api/projects/${encodeURIComponent(id)}/open`, { method: 'POST' })
+    if (!response.ok) setError(await errorText(response, 'Could not open that project'))
+  }
+
+  function exportProject() {
+    if (!live?.activeProjectId) return
+    const link = document.createElement('a')
+    link.href = `/api/projects/${encodeURIComponent(live.activeProjectId)}/export`
+    link.download = ''
+    link.click()
+  }
+
+  async function importProject(file: File) {
+    const body = new FormData()
+    body.append('file', file)
+    const response = await fetch('/api/projects/import', { method: 'POST', body })
+    if (!response.ok) setError(await errorText(response, 'Import failed'))
+  }
+
+  async function deleteProject() {
+    if (!live?.activeProjectId || live.projects.length < 2) return
+    const name = show?.name || 'this project'
+    if (!window.confirm(`Delete "${name}"? Its cues and media are removed from this server.`)) return
+    const response = await fetch(`/api/projects/${encodeURIComponent(live.activeProjectId)}`, { method: 'DELETE' })
+    if (!response.ok) setError(await errorText(response, 'Could not delete that project'))
+  }
+
+  async function uploadLibrary(file: File) {
+    const body = new FormData()
+    body.append('file', file)
+    setUploadingId('library')
+    try {
+      const response = await fetch('/api/media', { method: 'POST', body })
+      if (!response.ok) setError(await errorText(response, 'Upload failed'))
+    } catch {
+      setError('Upload failed')
+    } finally {
+      setUploadingId(null)
+    }
+  }
+
+  function removeOutput(outputId: string, name: string) {
+    if (outputCueUses(show?.cues ?? [], outputId) > 0) return
+    if (!window.confirm(`Remove "${name}"?`)) return
+    send({ type: 'removeOutput', outputId })
+  }
+
+  async function removeAsset(id: string, fileName: string) {
+    if (!window.confirm(`Remove "${fileName}" from the library?`)) return
+    const response = await fetch(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (!response.ok) setError(await errorText(response, 'Could not remove that file'))
   }
 
   const picked = new Set(chosenIds())
@@ -563,6 +717,74 @@ export function ControllerApp() {
             >
               {show.locked ? 'Unlock' : 'Lock'}
             </button>
+          )}
+          {show && (
+            <>
+              <button
+                type="button"
+                className="text-btn"
+                title="Undo (Ctrl+Z)"
+                disabled={status !== 'open' || !!show.locked || !live?.canUndo}
+                onClick={() => send({ type: 'undo' })}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="text-btn"
+                title="Redo (Ctrl+Y)"
+                disabled={status !== 'open' || !!show.locked || !live?.canRedo}
+                onClick={() => send({ type: 'redo' })}
+              >
+                Redo
+              </button>
+            </>
+          )}
+          {show && live && (
+            <details className="project-menu" ref={projectMenuRef}>
+              <summary>Projects</summary>
+              <div className="project-panel">
+                <div className="project-list">
+                  {live.projects.map((project) => (
+                    <button
+                      key={project.id}
+                      type="button"
+                      className={project.id === live.activeProjectId ? 'is-active' : ''}
+                      onClick={() => {
+                        closeProjects()
+                        void openProject(project.id)
+                      }}
+                    >
+                      {project.name}
+                    </button>
+                  ))}
+                </div>
+                <button type="button" disabled={status !== 'open'} onClick={() => { closeProjects(); void createProject() }}>
+                  New project
+                </button>
+                <button type="button" disabled={status !== 'open'} onClick={() => { closeProjects(); exportProject() }}>
+                  Export
+                </button>
+                <label className="project-import">
+                  Import
+                  <input
+                    type="file"
+                    hidden
+                    accept=".zip,.json,application/zip,application/json"
+                    disabled={status !== 'open'}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0]
+                      event.target.value = ''
+                      closeProjects()
+                      if (file) void importProject(file)
+                    }}
+                  />
+                </label>
+                <button type="button" className="danger" disabled={status !== 'open' || live.projects.length < 2} onClick={() => { closeProjects(); void deleteProject() }}>
+                  Delete project
+                </button>
+              </div>
+            </details>
           )}
         </div>
         <div className="presence">
@@ -627,6 +849,8 @@ export function ControllerApp() {
           <div className="cue-scroll">
             {visibleCues.map((cue) => {
               const isStandby = cue.id === live?.standbyCueId
+              const isOsc = cue.id === live?.oscCueId
+              const isPlaying = cueIsPlaying(cue.id, live?.looks)
               const isSelected = picked.has(cue.id)
               const mark = followMark(cue, show?.cues ?? [])
               const kids = show ? childCues(show.cues, cue) : []
@@ -650,7 +874,7 @@ export function ControllerApp() {
               return (
                 <div key={cue.id} className={cue.parentId ? 'cue-block is-child' : 'cue-block'}>
                   <div
-                    className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${cue.role === 'group' ? ' is-group' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
+                    className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${isOsc ? ' is-osc' : ''}${cue.role === 'group' ? ' is-group' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
                     data-standby={isStandby ? 'true' : 'false'}
                     onContextMenu={(event) => openCueMenu(event, cue.id)}
                     onDragOver={(event) => onCueDragOver(event, cue)}
@@ -722,8 +946,31 @@ export function ControllerApp() {
                           {warnings.length}
                         </span>
                       )}
+                      {isOsc && <span className="osc-hit">OSC</span>}
                       {isStandby && <span className="stby">STBY</span>}
                     </button>
+                    <button
+                      type="button"
+                      className="cue-play"
+                      aria-label={`Play ${cue.name}`}
+                      title="Play this cue. Standby stays, and the following cue does not run."
+                      disabled={status !== 'open'}
+                      onClick={() => send({ type: 'playCue', cueId: cue.id })}
+                    >
+                      ▶
+                    </button>
+                    {isPlaying && (
+                      <button
+                        type="button"
+                        className="cue-stop"
+                        aria-label={`Stop ${cue.name}`}
+                        title="Stop this cue. Standby stays, and the following cue does not run."
+                        disabled={status !== 'open'}
+                        onClick={() => send({ type: 'stopCue', cueId: cue.id })}
+                      >
+                        ■
+                      </button>
+                    )}
                     <div className="nudge">
                       <button
                         type="button"
@@ -768,6 +1015,7 @@ export function ControllerApp() {
               isStandby={selected.id === live?.standbyCueId}
               locked={!!show.locked}
               warnings={warningsFor(selected, show.cues, show.outputs, live?.midiPorts ?? [])}
+              library={show.library ?? []}
               uploadingId={uploadingId}
               selectedCount={picked.has(selected.id) ? picked.size : 1}
               oscListen={live?.oscListen ?? 0}
@@ -777,12 +1025,18 @@ export function ControllerApp() {
               onUngroup={() => send({ type: 'ungroupCues', cueIds: [selected.id] })}
               onDelete={() => {
                 const ids = picked.has(selected.id) && picked.size > 1 ? [...picked] : [selected.id]
-                if (ids.length === 1) send({ type: 'deleteCue', cueId: ids[0] })
-                else send({ type: 'deleteCues', cueIds: ids })
+                deleteCues(ids)
               }}
               onAdd={(outputId, kind) => send({ type: 'addAction', cueId: selected.id, outputId, kind })}
               onPatch={(actionId, patch) => send({ type: 'updateAction', cueId: selected.id, actionId, patch })}
-              onRemove={(actionId) => send({ type: 'removeAction', cueId: selected.id, actionId })}
+              onRemove={(actionId) => {
+                const action = selected.actions.find((item) => item.id === actionId)
+                const outputName = show.outputs.find((output) => output.id === action?.outputId)?.name
+                const label = action ? actionSummary(action) : 'this action'
+                const where = outputName ? ` on ${outputName}` : ''
+                if (!window.confirm(`Remove ${label}${where} from "${selected.name}"?`)) return
+                send({ type: 'removeAction', cueId: selected.id, actionId })
+              }}
               onUpload={(actionId, file) => void upload(selected.id, actionId, file)}
               onError={setError}
             />
@@ -806,6 +1060,7 @@ export function ControllerApp() {
                 ? `${location.protocol}//${shareHost}${location.port ? `:${location.port}` : ''}/out/${encodeURIComponent(output.id)}`
                 : ''
               const now = kind === 'screen' ? lookLabel(live?.looks[output.id] ?? null) : live?.sent?.[output.id] || 'Idle'
+              const cueUses = outputCueUses(show.cues, output.id)
               return (
                 <article key={output.id} className="output-card">
                   <div className="output-title">
@@ -872,7 +1127,13 @@ export function ControllerApp() {
                         <a href={localUrl} target="_blank" rel="noreferrer">
                           Open
                         </a>
-                        <button type="button" className="text-btn danger" disabled={!!show.locked} onClick={() => send({ type: 'removeOutput', outputId: output.id })}>
+                        <button
+                          type="button"
+                          className="text-btn danger"
+                          disabled={!!show.locked || cueUses > 0}
+                          title={cueUses > 0 ? 'This output is still used. Take it off those cues first.' : 'Remove this output'}
+                          onClick={() => removeOutput(output.id, output.name)}
+                        >
                           Remove
                         </button>
                       </div>
@@ -881,7 +1142,13 @@ export function ControllerApp() {
                   )}
                   {kind !== 'screen' && (
                     <div className="out-links">
-                      <button type="button" className="text-btn danger" disabled={!!show.locked} onClick={() => send({ type: 'removeOutput', outputId: output.id })}>
+                      <button
+                        type="button"
+                        className="text-btn danger"
+                        disabled={!!show.locked || cueUses > 0}
+                        title={cueUses > 0 ? 'This output is still used. Take it off those cues first.' : 'Remove this output'}
+                        onClick={() => removeOutput(output.id, output.name)}
+                      >
                         Remove
                       </button>
                     </div>
@@ -915,6 +1182,56 @@ export function ControllerApp() {
                 Add
               </button>
             </form>
+            <section className="library-block">
+              <div className="library-head">
+                <h2>Library</h2>
+                <label className={`text-btn${show?.locked || uploadingId === 'library' ? ' is-disabled' : ''}`}>
+                  {uploadingId === 'library' ? 'Uploading…' : 'Add'}
+                  <input
+                    type="file"
+                    hidden
+                    accept="image/*,video/*,audio/*,.svg,.webp,.mp4,.webm,.mov,.m4v,.mp3,.wav,.ogg,.m4a,.aac,.flac"
+                    disabled={!!show?.locked || uploadingId === 'library'}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0]
+                      event.target.value = ''
+                      if (file) void uploadLibrary(file)
+                    }}
+                  />
+                </label>
+              </div>
+              {(show?.library.length ?? 0) === 0 && <p className="empty">No media yet. Add a file here, then reuse it from any cue.</p>}
+              <ul className="library-list">
+                {(show?.library ?? []).map((asset) => {
+                  const used = mediaUses(show?.cues ?? [], live?.looks, asset.src)
+                  return (
+                    <li key={asset.id} className="library-item">
+                      {asset.kind === 'image' ? (
+                        <img className="library-thumb" src={asset.src} alt="" />
+                      ) : (
+                        <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? 'Vid' : 'Aud'}</span>
+                      )}
+                      <span className="library-meta">
+                        <span className="library-name" title={asset.fileName}>{asset.fileName}</span>
+                        <span className="library-kind">
+                          {asset.kind} · {formatBytes(asset.bytes)}
+                          {used > 0 ? ` · ${used} in use` : ''}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="text-btn danger"
+                        disabled={!!show?.locked || used > 0}
+                        title={used > 0 ? 'This file is still used. Take it off those cues first.' : 'Remove from the library'}
+                        onClick={() => void removeAsset(asset.id, asset.fileName)}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
           </div>
         </aside>
       </div>
@@ -955,8 +1272,8 @@ export function ControllerApp() {
             setCueMenu(null)
           }}
           onDelete={() => {
-            deleteSelected()
             setCueMenu(null)
+            deleteSelected()
           }}
         />
       )}
@@ -1149,6 +1466,7 @@ function CueInspector({
   isStandby,
   locked,
   warnings,
+  library,
   uploadingId,
   selectedCount,
   oscListen,
@@ -1169,6 +1487,7 @@ function CueInspector({
   isStandby: boolean
   locked: boolean
   warnings: string[]
+  library: MediaAsset[]
   uploadingId: string | null
   selectedCount: number
   oscListen: number
@@ -1456,10 +1775,28 @@ function CueInspector({
                 </label>
               )}
               {(action.kind === 'image' || action.kind === 'video' || action.kind === 'audio') && (
-                <label className="field">
-                  <FieldLabel tip="The image, video, or audio file that output plays when the cue fires.">File</FieldLabel>
+                <div className="field">
+                  <FieldLabel tip="Upload a file, or pick one already in this project's library. Other cues in this project can use the same file.">File</FieldLabel>
+                  <select
+                    aria-label="Library file"
+                    value={library.find((asset) => asset.src === action.src)?.id ?? ''}
+                    onChange={(event) => {
+                      const asset = library.find((item) => item.id === event.target.value)
+                      if (!asset) return
+                      onPatch(action.id, { src: asset.src, fileName: asset.fileName })
+                    }}
+                  >
+                    <option value="">{action.fileName || action.src ? 'From library' : 'Choose from library'}</option>
+                    {library
+                      .filter((asset) => asset.kind === action.kind)
+                      .map((asset) => (
+                        <option key={asset.id} value={asset.id}>
+                          {asset.fileName}
+                        </option>
+                      ))}
+                  </select>
                   <span className="file-btn">
-                    {uploadingId === action.id ? 'Uploading…' : action.fileName || action.src || 'Choose file'}
+                    {uploadingId === action.id ? 'Uploading…' : action.fileName || action.src || 'Upload a new file'}
                     <input
                       type="file"
                       hidden
@@ -1472,7 +1809,7 @@ function CueInspector({
                       }}
                     />
                   </span>
-                </label>
+                </div>
               )}
               {action.kind === 'title' && (
                 <label className="field">

@@ -18,6 +18,8 @@ import {
   sanitizeOscArgs,
   type Cue,
   type CueAction,
+  type LibraryKind,
+  type MediaAsset,
   type OutputDef,
   type OutputLook,
   type ShowFile,
@@ -77,6 +79,7 @@ export function defaultShow(): Persisted {
     ],
     standbyCueId: 'cue-blackout',
     looks: {},
+    library: [],
   }
 }
 
@@ -193,6 +196,30 @@ function readLook(value: unknown, outputs: OutputDef[]): OutputLook | null {
   return look
 }
 
+function readLibrary(value: unknown): MediaAsset[] {
+  if (!Array.isArray(value)) return []
+  const assets: MediaAsset[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.src !== 'string') continue
+    const id = item.id.trim()
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || seen.has(id)) continue
+    if (!item.src.startsWith('/media/') || item.src.includes('..')) continue
+    const kind: LibraryKind | null = item.kind === 'image' || item.kind === 'video' || item.kind === 'audio' ? item.kind : null
+    if (!kind) continue
+    seen.add(id)
+    const bytes = typeof item.bytes === 'number' && Number.isFinite(item.bytes) && item.bytes >= 0 ? Math.round(item.bytes) : 0
+    assets.push({
+      id,
+      fileName: typeof item.fileName === 'string' && item.fileName.trim() ? clipText(item.fileName, 180) : 'file',
+      src: item.src.slice(0, 300),
+      kind,
+      bytes,
+    })
+  }
+  return assets
+}
+
 export function sanitizeShow(value: unknown): Persisted {
   const fallback = defaultShow()
   if (!isRecord(value)) return fallback
@@ -214,7 +241,7 @@ export function sanitizeShow(value: unknown): Persisted {
       if (parsed) looks[outputId] = parsed
     }
   }
-  return { name, locked: value.locked === true, outputs, cues, standbyCueId, looks }
+  return { name, locked: value.locked === true, outputs, cues, standbyCueId, looks, library: readLibrary(value.library) }
 }
 
 export class ShowStore {
