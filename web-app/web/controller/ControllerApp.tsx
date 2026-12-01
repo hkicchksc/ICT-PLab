@@ -140,6 +140,15 @@ function cueIsPlaying(cueId: string, looks: LiveSnapshot['looks'] | undefined): 
   return Object.values(looks).some((look) => look?.cueId === cueId)
 }
 
+function cuePending(live: LiveSnapshot | null, cueId: string): LiveSnapshot['pendingAuto'] {
+  if (!live) return null
+  if (live.pendingAuto?.cueId === cueId) return live.pendingAuto
+  for (const run of live.groupRuns ?? []) {
+    if (run.pending?.cueId === cueId) return run.pending
+  }
+  return null
+}
+
 function outputCueUses(cues: Cue[], outputId: string): number {
   let count = 0
   for (const cue of cues) for (const action of cue.actions) if (action.outputId === outputId) count += 1
@@ -301,13 +310,14 @@ export function ControllerApp() {
   }, [live?.standbyCueId])
 
   const pendingCueId = live?.pendingAuto?.cueId ?? null
+  const groupClock = (live?.groupRuns ?? []).some((run) => !!run.pending && !run.pending.followCueId)
   const fadingUntil = live?.fadingUntil ?? null
   useEffect(() => {
-    if (!pendingCueId && !fadingUntil) return
+    if (!pendingCueId && !fadingUntil && !groupClock) return
     setNow(Date.now())
     const id = window.setInterval(() => setNow(Date.now()), 200)
     return () => window.clearInterval(id)
-  }, [pendingCueId, fadingUntil])
+  }, [pendingCueId, fadingUntil, groupClock])
 
   const standby = show?.cues.find((cue) => cue.id === live?.standbyCueId) ?? null
   const selected = show?.cues.find((cue) => cue.id === selectedId) ?? null
@@ -833,7 +843,7 @@ export function ControllerApp() {
             </button>
           </div>
           <div className="cue-tools">
-            <button type="button" className="text-btn" disabled={!canGroup} title="Put the selected cues in a group. GO fires them together." onClick={groupSelected}>
+            <button type="button" className="text-btn" disabled={!canGroup} title="Put the selected cues in a group. GO fires them together. Play runs them in order, and each cue keeps its own After this cue." onClick={groupSelected}>
               Group
             </button>
             <button type="button" className="text-btn" disabled={!canUngroup} title="Take the selected cues out of their group." onClick={ungroupSelected}>
@@ -855,10 +865,16 @@ export function ControllerApp() {
               const mark = followMark(cue, show?.cues ?? [])
               const kids = show ? childCues(show.cues, cue) : []
               const warnings = show ? warningsFor(cue, show.cues, show.outputs, live?.midiPorts ?? []) : []
-              const waiting = live?.pendingAuto?.cueId === cue.id ? live.pendingAuto : null
+              const run = cue.role === 'group' ? live?.groupRuns?.find((item) => item.groupId === cue.id) : undefined
+              const childRun = cue.parentId ? live?.groupRuns?.find((item) => item.groupId === cue.parentId) : undefined
+              const waiting = cuePending(live, cue.id)
               const remain = waiting && !waiting.followCueId ? waiting.goAt - (now + skew) : null
               const followWait = waiting?.followCueId ? 'when media ends' : ''
+              const manualNext = childRun && !childRun.pending && childRun.nextCueId === cue.id ? 'next in group' : ''
               const groupLine = cue.role === 'group' ? `${kids.length} ${kids.length === 1 ? 'cue' : 'cues'}` : ''
+              const runningLine = run ? 'Playing' : ''
+              const childPlaying = cue.role === 'group' && kids.some((kid) => cueIsPlaying(kid.id, live?.looks))
+              const showStop = isPlaying || !!run || childPlaying
               const moveIds = picked.has(cue.id) && picked.size > 1 ? [...picked] : [cue.id]
               const actionsOpen = openActions.has(cue.id)
               const showActions = cue.role !== 'group' && cue.actions.length > 0
@@ -874,7 +890,7 @@ export function ControllerApp() {
               return (
                 <div key={cue.id} className={cue.parentId ? 'cue-block is-child' : 'cue-block'}>
                   <div
-                    className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${isOsc ? ' is-osc' : ''}${cue.role === 'group' ? ' is-group' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
+                    className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${isOsc ? ' is-osc' : ''}${cue.role === 'group' ? ' is-group' : ''}${run ? ' is-running' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
                     data-standby={isStandby ? 'true' : 'false'}
                     onContextMenu={(event) => openCueMenu(event, cue.id)}
                     onDragOver={(event) => onCueDragOver(event, cue)}
@@ -933,11 +949,11 @@ export function ControllerApp() {
                         <span className="cue-name">{cue.name}</span>
                         {cue.note && <span className="cue-note">{cue.note}</span>}
                         {cue.oscTrigger && <span className="cue-follow">{cue.oscTrigger}</span>}
-                        {(mark || groupLine || remain !== null || followWait) && (
+                        {(mark || groupLine || runningLine || manualNext || remain !== null || followWait) && (
                           <span className="cue-follow">
-                            {mark || groupLine}
-                            {(mark || groupLine) && (remain !== null || followWait) ? ' · ' : ''}
-                            {remain !== null ? `in ${formatRemain(remain)}` : followWait}
+                            {[mark, groupLine, runningLine, manualNext, remain !== null ? `in ${formatRemain(remain)}` : followWait]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </span>
                         )}
                       </span>
@@ -953,18 +969,26 @@ export function ControllerApp() {
                       type="button"
                       className="cue-play"
                       aria-label={`Play ${cue.name}`}
-                      title="Play this cue. Standby stays, and the following cue does not run."
+                      title={
+                        cue.role === 'group'
+                          ? 'Play this group. Cues run in order and each one uses its own After this cue. Other groups keep playing. Standby stays.'
+                          : 'Play this cue. Standby stays, and the following cue does not run.'
+                      }
                       disabled={status !== 'open'}
                       onClick={() => send({ type: 'playCue', cueId: cue.id })}
                     >
                       ▶
                     </button>
-                    {isPlaying && (
+                    {showStop && (
                       <button
                         type="button"
                         className="cue-stop"
                         aria-label={`Stop ${cue.name}`}
-                        title="Stop this cue. Standby stays, and the following cue does not run."
+                        title={
+                          cue.role === 'group'
+                            ? 'Stop this group and cancel its After this cue chain. Other groups keep playing. Standby stays.'
+                            : 'Stop this cue. Standby stays, and the following cue does not run.'
+                        }
                         disabled={status !== 'open'}
                         onClick={() => send({ type: 'stopCue', cueId: cue.id })}
                       >
@@ -1612,7 +1636,15 @@ function CueInspector({
           </FieldLabel>
         </label>
         <label className="field">
-          <FieldLabel tip="What happens after this cue fires: wait for GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick.">After this cue</FieldLabel>
+          <FieldLabel
+            tip={
+              cue.parentId
+                ? 'Used when you Play this cue\'s group. Wait holds for the next Play. Auto and When media ends start the next cue in the group. Other groups keep their own place.'
+                : 'What happens after this cue fires: wait for GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick.'
+            }
+          >
+            After this cue
+          </FieldLabel>
           <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
             <option value="wait">Wait for GO</option>
             <option value="auto">Auto next</option>
@@ -1681,7 +1713,9 @@ function CueInspector({
         )}
         {isGroupCue && (
           <div className="group-note">
-            <p className="empty">GO fires every cue in this group at the same time, then moves past the group.</p>
+            <p className="empty">
+              Play runs these cues in order. Each cue uses its own After this cue, and other groups can play at the same time. GO still fires every cue in the group together, then moves standby past the group.
+            </p>
             {kids.length === 0 ? (
               <p className="empty">This group is empty.</p>
             ) : (

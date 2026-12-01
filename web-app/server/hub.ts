@@ -67,6 +67,13 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
 
 const HISTORY_LIMIT = 100
 
+interface ActiveGroupRun {
+  groupId: string
+  nextCueId: string | null
+  pending: PendingAuto | null
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 interface ShowEdit {
   name: string
   outputs: OutputDef[]
@@ -102,6 +109,7 @@ export class Hub {
   private fadeTimer: ReturnType<typeof setTimeout> | null = null
   private fadingUntil: number | null = null
   private pendingAuto: PendingAuto | null = null
+  private readonly groupRuns = new Map<string, ActiveGroupRun>()
   private readonly deviceJobs: { timer: ReturnType<typeof setTimeout>; cueId: string }[] = []
   private readonly sent = new Map<string, string>()
   private readonly osc = new OscSender()
@@ -133,6 +141,7 @@ export class Hub {
 
   dispose(): void {
     this.clearAuto()
+    this.clearGroupRuns()
     this.clearFade()
     this.clearDeviceTimers()
     if (this.midiWatch) clearInterval(this.midiWatch)
@@ -354,33 +363,46 @@ export class Hub {
     this.commit({ arm: true })
   }
 
-  /** Fire this cue's actions. Standby stays put, and After this cue does not run. */
+  /** Fire this cue's actions. Standby stays put, and After this cue does not run. A group starts its own sequence instead. */
   private playCueOnly(cueId: string): void {
     const cue = this.cue(cueId)
     if (!cue) return
+    if (cue.role === 'group') {
+      this.playGroup(cueId)
+      return
+    }
     const index = this.data.cues.findIndex((item) => item.id === cueId)
     this.soloPlay.add(cueId)
     const blocksNext = this.pendingIsAfter(cueId, index)
     if (blocksNext) this.clearAuto()
+    const groupHeld = this.silenceGroupAfter(cueId)
     this.clearFade()
     const goAt = Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
     const fired = this.dispatchCue(cue, goAt)
     console.log(`GO "${cue.name}" standby held -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
-    this.commit({ arm: blocksNext })
+    this.commit({ arm: blocksNext || groupHeld })
   }
 
-  /** Cut this cue's outputs. Standby stays put, and After this cue does not run. */
+  /** Cut this cue's outputs. Standby stays put, and After this cue does not run. Stopping a group ends only that group's sequence. */
   private stopCue(cueId: string): void {
     const cue = this.cue(cueId)
     if (!cue) return
+    if (cue.role === 'group') {
+      this.stopGroup(cue)
+      return
+    }
     const outputIds = Object.entries(this.data.looks)
       .filter(([, look]) => look?.cueId === cueId)
       .map(([outputId]) => outputId)
-    if (!outputIds.length) return
     const index = this.data.cues.findIndex((item) => item.id === cueId)
     this.soloPlay.add(cueId)
     const blocksNext = this.pendingIsAfter(cueId, index)
     if (blocksNext) this.clearAuto()
+    const groupHeld = this.silenceGroupAfter(cueId)
+    if (!outputIds.length) {
+      if (groupHeld) this.commit()
+      return
+    }
     this.clearDeviceTimers(cueId)
     for (const outputId of outputIds) {
       delete this.data.looks[outputId]
@@ -430,6 +452,7 @@ export class Hub {
 
   private panic(): void {
     this.clearAuto()
+    this.clearGroupRuns()
     this.clearFade()
     this.clearDeviceTimers()
     this.data.looks = {}
@@ -456,6 +479,7 @@ export class Hub {
       return
     }
     this.clearAuto()
+    this.clearGroupRuns()
     this.clearDeviceTimers()
     const doneAt = Date.now() + ms
     this.fadingUntil = doneAt
@@ -497,11 +521,23 @@ export class Hub {
     if (conn.role !== 'output' || !conn.outputId) return
     if (this.soloPlay.has(msg.cueId)) return
     const pending = this.pendingAuto
-    if (!pending?.followCueId || pending.followCueId !== msg.cueId || pending.followActionId !== msg.actionId) return
-    const action = this.cue(pending.followCueId)?.actions.find((item) => item.id === msg.actionId)
-    if (!action || action.outputId !== conn.outputId) return
-    const nextPreWait = this.cue(pending.cueId)?.preWaitMs ?? 0
-    this.go(pending.cueId, Date.now() + GO_LEAD_MS + nextPreWait)
+    if (pending?.followCueId === msg.cueId && pending.followActionId === msg.actionId) {
+      const action = this.cue(pending.followCueId)?.actions.find((item) => item.id === msg.actionId)
+      if (action && action.outputId === conn.outputId) {
+        const nextPreWait = this.cue(pending.cueId)?.preWaitMs ?? 0
+        this.go(pending.cueId, Date.now() + GO_LEAD_MS + nextPreWait)
+        return
+      }
+    }
+    for (const run of this.groupRuns.values()) {
+      const follow = run.pending
+      if (!follow?.followCueId || follow.followCueId !== msg.cueId || follow.followActionId !== msg.actionId) continue
+      const action = this.cue(follow.followCueId)?.actions.find((item) => item.id === msg.actionId)
+      if (!action || action.outputId !== conn.outputId) continue
+      const nextPreWait = this.cue(follow.cueId)?.preWaitMs ?? 0
+      this.fireGroupCue(run.groupId, follow.cueId, Date.now() + GO_LEAD_MS + nextPreWait)
+      return
+    }
   }
 
   private setLocked(locked: boolean): void {
@@ -543,6 +579,7 @@ export class Hub {
       this.data.standbyCueId = standby && this.data.cues.some((cue) => cue.id === standby) ? standby : (this.data.cues[0]?.id ?? null)
     }
     if (cancelFollow) this.clearAuto()
+    for (const id of drop) this.clearGroupRun(id)
     this.commit({ arm: true })
   }
 
@@ -552,6 +589,7 @@ export class Hub {
     const next = groupCueIds(this.data.cues, ids, groupId)
     if (!next) return
     if (this.data.standbyCueId && removedGroups.has(this.data.standbyCueId)) this.data.standbyCueId = groupId
+    for (const id of removedGroups) this.clearGroupRun(id)
     this.data.cues = next
     this.commit()
   }
@@ -559,6 +597,7 @@ export class Hub {
   private ungroupCues(ids: string[]): void {
     const groups = ids.filter((id) => this.cue(id)?.role === 'group')
     if (groups.length === 0) return
+    for (const id of groups) this.clearGroupRun(id)
     let standby = this.data.standbyCueId
     if (standby && groups.includes(standby)) standby = this.data.cues.find((cue) => cue.parentId === standby)?.id ?? null
     this.data.cues = ungroupCueIds(this.data.cues, groups)
@@ -923,6 +962,168 @@ export class Hub {
     return pendingAt > index
   }
 
+  /** Play walks this group's cues in order. Each cue's After this cue stays inside the group, and other groups keep their own sequences. */
+  private playGroup(groupId: string): void {
+    const kids = this.childrenOf(groupId)
+    if (kids.length === 0) return
+    const run = this.groupRuns.get(groupId)
+    if (run?.pending && kids.some((cue) => cue.id === run.pending?.cueId)) {
+      this.fireGroupCue(groupId, run.pending.cueId)
+      return
+    }
+    if (run?.nextCueId && kids.some((cue) => cue.id === run.nextCueId)) {
+      this.fireGroupCue(groupId, run.nextCueId)
+      return
+    }
+    this.fireGroupCue(groupId, kids[0].id)
+  }
+
+  private fireGroupCue(groupId: string, cueId: string, scheduledGoAt?: number): void {
+    const cue = this.cue(cueId)
+    if (!cue || cue.parentId !== groupId) {
+      this.clearGroupRun(groupId)
+      this.commit()
+      return
+    }
+    if (scheduledGoAt !== undefined && this.groupRuns.get(groupId)?.pending?.cueId !== cueId) return
+    this.clearGroupTimer(groupId)
+    this.soloPlay.delete(cueId)
+    const goAt = scheduledGoAt ?? Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
+    const fired = this.dispatchCue(cue, goAt)
+    const successorId = this.successorInGroup(cue)
+    if (!successorId) this.clearGroupRun(groupId)
+    else if (cue.continue === 'auto') {
+      const nextPreWait = this.cue(successorId)?.preWaitMs ?? 0
+      this.armGroupAuto(groupId, successorId, goAt + (cue.autoAfterMs ?? 0) + nextPreWait)
+    } else if (cue.continue === 'follow') this.armGroupFollow(groupId, cue, successorId)
+    else this.groupRuns.set(groupId, { groupId, nextCueId: successorId, pending: null, timer: null })
+    console.log(`GROUP "${this.cue(groupId)?.name ?? groupId}" "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    this.commit()
+  }
+
+  private stopGroup(cue: Cue): void {
+    this.clearGroupRun(cue.id)
+    const owned = new Set([cue.id, ...this.childrenOf(cue.id).map((item) => item.id)])
+    const outputIds = Object.entries(this.data.looks)
+      .filter(([, look]) => !!look && owned.has(look.cueId))
+      .map(([outputId]) => outputId)
+    for (const id of owned) this.clearDeviceTimers(id)
+    for (const outputId of outputIds) {
+      delete this.data.looks[outputId]
+      this.sent.delete(outputId)
+      const output = this.data.outputs.find((item) => item.id === outputId)
+      if (!output) continue
+      if (outputKindOf(output) === 'screen') this.sendOutput(outputId, { type: 'panic' })
+      else if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) {
+        for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
+      }
+    }
+    console.log(`STOP "${cue.name}"`)
+    this.commit({ arm: true })
+  }
+
+  private childrenOf(groupId: string): Cue[] {
+    return this.data.cues.filter((item) => item.parentId === groupId)
+  }
+
+  /** Next cue in the same group. A loop or follow target outside the group ends the sequence. */
+  private successorInGroup(cue: Cue): string | null {
+    if (!cue.parentId || cue.continue === 'manual') {
+      if (!cue.parentId) return null
+      const kids = this.childrenOf(cue.parentId)
+      const index = kids.findIndex((item) => item.id === cue.id)
+      return kids[index + 1]?.id ?? null
+    }
+    if (cue.loopToCueId) {
+      if (cue.loopToCueId === cue.id) return cue.id
+      const target = this.cue(cue.loopToCueId)
+      if (target?.parentId === cue.parentId) return target.id
+      return null
+    }
+    const kids = this.childrenOf(cue.parentId)
+    const index = kids.findIndex((item) => item.id === cue.id)
+    return kids[index + 1]?.id ?? null
+  }
+
+  /** Cancel this group's queued After this cue when Play or Stop hits the cue that would have caused it. */
+  private silenceGroupAfter(cueId: string): boolean {
+    const cue = this.cue(cueId)
+    if (!cue?.parentId) return false
+    const run = this.groupRuns.get(cue.parentId)
+    if (!run?.pending) return false
+    const kids = this.childrenOf(cue.parentId)
+    const index = kids.findIndex((item) => item.id === cueId)
+    const pendingAt = kids.findIndex((item) => item.id === run.pending?.cueId)
+    const blocks = run.pending.followCueId === cueId || run.pending.cueId === cueId || (index >= 0 && pendingAt > index)
+    if (!blocks) return false
+    this.clearGroupTimer(cue.parentId)
+    const nextCueId = run.pending.cueId
+    run.pending = null
+    run.nextCueId = kids.some((item) => item.id === nextCueId) ? nextCueId : null
+    if (!run.nextCueId) this.groupRuns.delete(cue.parentId)
+    return true
+  }
+
+  private armGroupAuto(groupId: string, cueId: string, goAt: number): void {
+    this.clearGroupTimer(groupId)
+    const delay = Math.max(0, goAt - GO_LEAD_MS - Date.now())
+    const timer = setTimeout(() => {
+      const run = this.groupRuns.get(groupId)
+      if (run?.timer === timer) run.timer = null
+      this.fireGroupCue(groupId, cueId, goAt)
+    }, delay)
+    this.groupRuns.set(groupId, { groupId, nextCueId: cueId, pending: { cueId, goAt }, timer })
+  }
+
+  private armGroupFollow(groupId: string, cue: Cue, successorId: string): void {
+    this.clearGroupTimer(groupId)
+    const master = followMaster(cue)
+    if (!master) {
+      this.groupRuns.set(groupId, { groupId, nextCueId: successorId, pending: null, timer: null })
+      return
+    }
+    this.groupRuns.set(groupId, {
+      groupId,
+      nextCueId: successorId,
+      pending: { cueId: successorId, goAt: 0, followCueId: cue.id, followActionId: master.id },
+      timer: null,
+    })
+  }
+
+  private clearGroupTimer(groupId: string): void {
+    const run = this.groupRuns.get(groupId)
+    if (!run?.timer) return
+    clearTimeout(run.timer)
+    run.timer = null
+  }
+
+  private clearGroupRun(groupId: string): void {
+    this.clearGroupTimer(groupId)
+    this.groupRuns.delete(groupId)
+  }
+
+  private clearGroupRuns(): void {
+    for (const groupId of [...this.groupRuns.keys()]) this.clearGroupRun(groupId)
+  }
+
+  private pruneGroupRuns(): void {
+    for (const groupId of [...this.groupRuns.keys()]) {
+      const run = this.groupRuns.get(groupId)
+      const group = this.cue(groupId)
+      if (!run || !group || group.role !== 'group') {
+        this.clearGroupRun(groupId)
+        continue
+      }
+      const kids = new Set(this.childrenOf(groupId).map((cue) => cue.id))
+      if (run.pending && !kids.has(run.pending.cueId)) {
+        this.clearGroupTimer(groupId)
+        run.pending = null
+      }
+      if (run.nextCueId && !kids.has(run.nextCueId)) run.nextCueId = null
+      if (!run.pending && !run.nextCueId) this.clearGroupRun(groupId)
+    }
+  }
+
   private successorId(cue: Cue, index: number): string | null {
     if (cue.continue !== 'manual' && cue.loopToCueId) {
       const target = this.cue(cue.loopToCueId)
@@ -995,6 +1196,7 @@ export class Hub {
   }
 
   private commit(options: { arm?: boolean; history?: boolean } = {}): void {
+    this.pruneGroupRuns()
     if (options.history !== false) this.rememberEdit()
     this.revision += 1
     this.store.save()
@@ -1194,6 +1396,7 @@ export class Hub {
 
   private stopOutputs(): void {
     this.clearAuto()
+    this.clearGroupRuns()
     this.clearFade()
     this.clearDeviceTimers()
     this.sent.clear()
@@ -1245,6 +1448,11 @@ export class Hub {
         revision: this.revision,
         standbyCueId: this.data.standbyCueId,
         pendingAuto: this.pendingAuto,
+        groupRuns: [...this.groupRuns.values()].map((run) => ({
+          groupId: run.groupId,
+          nextCueId: run.nextCueId,
+          pending: run.pending,
+        })),
         looks,
         controllers: this.conns
           .filter((conn) => conn.role === 'controller')

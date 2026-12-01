@@ -908,6 +908,133 @@ async function main(): Promise<void> {
     await ctl.until('selection deleted', () => !ctl.latestState()?.show.cues.some((cue) => cue.id === leftCue || cue.id === rightCue))
     console.log('group, paste, and multi-delete ok')
 
+    ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
+    await ctl.until(
+      'group sequences idle',
+      () => ctl.latestState()?.live.standbyCueId === 'cue-blackout' && ctl.latestState()?.live.pendingAuto === null && (ctl.latestState()?.live.groupRuns.length ?? 1) === 0,
+    )
+
+    async function groupPair(outputId: string, mode: 'auto' | 'manual' | 'follow', autoAfterMs = 400) {
+      const firstId = await addCueId()
+      const secondId = await addCueId()
+      ctl.send({ type: 'addAction', cueId: firstId, outputId, kind: mode === 'follow' ? 'video' : 'blackout' })
+      ctl.send({ type: 'addAction', cueId: secondId, outputId, kind: 'blackout' })
+      await ctl.until(`group pair actions ${firstId}`, () => {
+        const cues = ctl.latestState()?.show.cues ?? []
+        return (cues.find((cue) => cue.id === firstId)?.actions.length ?? 0) > 0 && (cues.find((cue) => cue.id === secondId)?.actions.length ?? 0) > 0
+      })
+      const actionId = ctl.latestState()?.show.cues.find((cue) => cue.id === firstId)?.actions[0]?.id
+      if (!actionId) throw new Error('missing group action')
+      if (mode === 'follow') {
+        ctl.send({ type: 'updateAction', cueId: firstId, actionId, patch: { src: '/media/bars.svg', fileName: 'bars.svg' } })
+        ctl.send({ type: 'updateCue', cueId: firstId, continue: 'follow' })
+        await ctl.until(`follow pair ${firstId}`, () => {
+          const cue = ctl.latestState()?.show.cues.find((item) => item.id === firstId)
+          return cue?.continue === 'follow' && !!cue.actions[0]?.src
+        })
+      } else if (mode === 'auto') {
+        ctl.send({ type: 'updateCue', cueId: firstId, continue: 'auto', autoAfterMs })
+        await ctl.until(`auto pair ${firstId}`, () => ctl.latestState()?.show.cues.find((cue) => cue.id === firstId)?.continue === 'auto')
+      }
+      ctl.send({ type: 'groupCues', cueIds: [firstId, secondId] })
+      await ctl.until(`grouped ${firstId}`, () => {
+        const cues = ctl.latestState()?.show.cues ?? []
+        return cues.some((cue) => cue.role === 'group' && cues.some((child) => child.parentId === cue.id && child.id === firstId))
+      })
+      const groupId = ctl.latestState()?.show.cues.find((cue) => cue.role === 'group' && ctl.latestState()?.show.cues.some((child) => child.parentId === cue.id && child.id === firstId))?.id
+      if (!groupId) throw new Error('missing play group')
+      return { groupId, firstId, secondId, actionId }
+    }
+
+    function firesOf(peer: Peer, cueId: string): Extract<ServerMessage, { type: 'fire' }>[] {
+      return peer.since('fire').filter((msg): msg is Extract<ServerMessage, { type: 'fire' }> => msg.type === 'fire' && msg.cueId === cueId)
+    }
+
+    const pairA = await groupPair('stage-left', 'auto', 400)
+    const pairB = await groupPair('stage-right', 'auto', 400)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'playCue', cueId: pairA.groupId })
+    ctl.send({ type: 'playCue', cueId: pairB.groupId })
+    await ctl.until('both groups waiting on the next cue', () => {
+      const runs = ctl.latestState()?.live.groupRuns ?? []
+      return (
+        runs.some((run) => run.groupId === pairA.groupId && run.pending?.cueId === pairA.secondId) &&
+        runs.some((run) => run.groupId === pairB.groupId && run.pending?.cueId === pairB.secondId)
+      )
+    })
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'group play leaves standby')
+    assert.equal(ctl.latestState()?.live.pendingAuto, null, 'group play leaves the main After this cue')
+    await ctl.until('both groups finished', () => {
+      const runs = ctl.latestState()?.live.groupRuns ?? []
+      return (
+        !runs.some((run) => run.groupId === pairA.groupId || run.groupId === pairB.groupId) &&
+        firesOf(left, pairA.secondId).length === 1 &&
+        firesOf(right, pairB.secondId).length === 1
+      )
+    })
+    const gapA = (firesOf(left, pairA.secondId)[0]?.goAt ?? 0) - (firesOf(left, pairA.firstId)[0]?.goAt ?? 0)
+    const gapB = (firesOf(right, pairB.secondId)[0]?.goAt ?? 0) - (firesOf(right, pairB.firstId)[0]?.goAt ?? 0)
+    assert.ok(gapA >= 350 && gapA < 2000, `group A gap ${gapA}`)
+    assert.ok(gapB >= 350 && gapB < 2000, `group B gap ${gapB}`)
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'finished groups leave standby')
+    console.log('two groups play with After this cue')
+
+    const stepped = await groupPair('stage-left', 'manual')
+    left.mark()
+    ctl.send({ type: 'playCue', cueId: stepped.groupId })
+    await left.until('group stepped once', () => firesOf(left, stepped.firstId).length === 1)
+    await ctl.until(
+      'group holds for the next play',
+      () => ctl.latestState()?.live.groupRuns.some((run) => run.groupId === stepped.groupId && run.nextCueId === stepped.secondId && run.pending === null) === true,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(firesOf(left, stepped.secondId).length, 0, 'wait for GO inside a group does not auto-advance')
+    ctl.send({ type: 'playCue', cueId: stepped.groupId })
+    await left.until('group stepped twice', () => firesOf(left, stepped.secondId).length === 1)
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout')
+    console.log('group wait steps on the next play')
+
+    const chained = await groupPair('stage-left', 'follow')
+    ctl.send({ type: 'playCue', cueId: chained.groupId })
+    await ctl.until(
+      'group follow armed',
+      () => ctl.latestState()?.live.groupRuns.some((run) => run.groupId === chained.groupId && run.pending?.followCueId === chained.firstId) === true,
+    )
+    left.mark()
+    left.send({ type: 'ended', cueId: chained.firstId, actionId: chained.actionId })
+    await left.until('group follow advanced', () => firesOf(left, chained.secondId).length === 1)
+    assert.equal(ctl.latestState()?.live.pendingAuto, null)
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'group follow leaves standby')
+    console.log('group follow ok')
+
+    const solo = await groupPair('stage-right', 'auto', 400)
+    right.mark()
+    ctl.send({ type: 'playCue', cueId: solo.firstId })
+    await right.until('solo child fired', () => firesOf(right, solo.firstId).length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.equal(firesOf(right, solo.secondId).length, 0, 'play on a cue inside a group does not run After this cue')
+    assert.equal(ctl.latestState()?.live.groupRuns.some((run) => run.groupId === solo.groupId), false)
+    console.log('play inside a group stays on that cue')
+
+    const stopA = await groupPair('stage-left', 'auto', 700)
+    const stopB = await groupPair('stage-right', 'auto', 700)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'playCue', cueId: stopA.groupId })
+    ctl.send({ type: 'playCue', cueId: stopB.groupId })
+    await ctl.until('stop pair waiting', () => {
+      const runs = ctl.latestState()?.live.groupRuns ?? []
+      return runs.some((run) => run.groupId === stopA.groupId && run.pending?.cueId === stopA.secondId) && runs.some((run) => run.groupId === stopB.groupId && run.pending?.cueId === stopB.secondId)
+    })
+    ctl.send({ type: 'stopCue', cueId: stopA.groupId })
+    await ctl.until('stopped group dropped', () => ctl.latestState()?.live.groupRuns.some((run) => run.groupId === stopA.groupId) === false)
+    await right.until('other group still finished', () => firesOf(right, stopB.secondId).length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(firesOf(left, stopA.secondId).length, 0, 'stop cancels that group only')
+    assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout')
+    console.log('stopping one group leaves the other playing')
+
     assert.ok(server.oscListen > 0, 'osc listener bound')
     const order = ctl.latestState()?.show.cues ?? []
     assert.equal(order[0]?.id, 'cue-blackout')

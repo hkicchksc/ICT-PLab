@@ -117,6 +117,8 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 .cue-row.is-standby.is-osc { background: var(--osc-dim); box-shadow: inset 3px 0 0 var(--osc); }
 .cue-row.is-selected.is-standby.is-osc { box-shadow: inset 3px 0 0 var(--osc), inset 0 0 0 1px var(--osc); }
 .cue-row.is-group .cue-name { font-weight: 650; }
+.cue-row.is-group.is-running:not(.is-standby) { box-shadow: inset 3px 0 0 var(--go); }
+.cue-row.is-group.is-running.is-selected:not(.is-standby) { box-shadow: inset 3px 0 0 var(--go), inset 0 0 0 1px var(--go); }
 .cue-row.is-dragging { opacity: 0.45; }
 .cue-row.drop-before::before,
 .cue-row.drop-after::after {

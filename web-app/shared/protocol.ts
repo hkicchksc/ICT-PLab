@@ -80,7 +80,7 @@ export interface Cue {
   preWaitMs?: number
   /** Audio or video action whose end fires the next cue when continue is follow. */
   followActionId?: string
-  /** A group fires every child cue together. Children store parentId. */
+  /** A group. GO fires every child together. Play runs the children in order, and each child's After this cue stays inside the group. Several groups can play at once. */
   role?: 'group'
   /** Set when this cue sits inside a group. */
   parentId?: string
@@ -151,10 +151,20 @@ export interface PendingAuto {
   followActionId?: string
 }
 
+/** One group's Play sequence. Independent of standby and of every other group. */
+export interface GroupRunState {
+  groupId: string
+  /** The cue the next Play on this group will fire. While `pending` is set, that cue is the one waiting. */
+  nextCueId: string | null
+  pending: PendingAuto | null
+}
+
 export interface LiveSnapshot {
   revision: number
   standbyCueId: string | null
   pendingAuto: PendingAuto | null
+  /** Sequences started with Play on a group. Empty when no group is mid-sequence. */
+  groupRuns: GroupRunState[]
   looks: Record<string, OutputLook | null>
   controllers: ControllerPresence[]
   outputs: OutputPresence[]
