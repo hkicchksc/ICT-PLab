@@ -21,16 +21,26 @@ if not exist "node_modules\" (
 )
 
 echo.
-echo SyncLab development server
-echo   Controller:  http://localhost:5178
-echo   API / media: http://localhost:8788
+echo Building SyncLab...
+call npm run build
+if errorlevel 1 (
+  echo Build failed.
+  pause
+  exit /b 1
+)
+
+echo.
+echo SyncLab
+echo   http://localhost:5178
 echo.
 echo The server prints LAN addresses on startup. Press Ctrl+C to stop.
 echo.
 
-start "SyncLab browser" cmd /c "timeout /t 4 /nobreak >nul & start http://localhost:5178"
+set PORT=5178
+start "SyncLab browser" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:5178"
 
-call npm run dev
+call npm start
+title SyncLab
 echo.
 echo SyncLab stopped.
 pause
