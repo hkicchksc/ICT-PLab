@@ -30,6 +30,9 @@ import {
   type ShowFile,
 } from '@shared/protocol'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
+import { clampPanelWidth, loadLayout, saveLayout, workspaceColumns, type PanelLayout } from './layout'
+import { SettingsDialog } from './SettingsDialog'
+import { formatBinding, loadShortcuts, matchShortcut, type ShortcutMap } from './shortcuts'
 
 const OPERATOR_KEY = 'synclab.operator'
 
@@ -230,9 +233,22 @@ export function ControllerApp() {
   const draggingIdsRef = useRef<string[]>([])
   const projectMenuRef = useRef<HTMLDetailsElement>(null)
   const [cueMenu, setCueMenu] = useState<{ cueId: string; x: number; y: number } | null>(null)
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts())
+  const [layout, setLayout] = useState<PanelLayout>(() => loadLayout())
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
 
   const send = useCallback((msg: Parameters<ShowSocket['send']>[0]) => {
     sockRef.current?.send(msg)
+  }, [])
+
+  const patchLayout = useCallback((patch: Partial<PanelLayout>) => {
+    setLayout((current) => {
+      const next = { ...current, ...patch }
+      saveLayout(next)
+      return next
+    })
   }, [])
 
   useEffect(() => {
@@ -308,6 +324,10 @@ export function ControllerApp() {
   useEffect(() => {
     document.querySelector('[data-standby="true"]')?.scrollIntoView({ block: 'nearest' })
   }, [live?.standbyCueId])
+
+  useEffect(() => {
+    document.querySelector('[data-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [selectedId])
 
   const pendingCueId = live?.pendingAuto?.cueId ?? null
   const groupClock = (live?.groupRuns ?? []).some((run) => !!run.pending && !run.pending.followCueId)
@@ -515,8 +535,41 @@ export function ControllerApp() {
     send({ type: 'redo' })
   }, [live?.canRedo, send, show?.locked])
 
+  const moveSelection = useCallback(
+    (direction: -1 | 1) => {
+      if (!show) return
+      const visible = show.cues
+        .filter((cue) => {
+          if (!cue.parentId) return true
+          const parent = show.cues.find((item) => item.id === cue.parentId)
+          return !(parent?.role === 'group' && parent.collapsed)
+        })
+        .map((cue) => cue.id)
+      if (!visible.length) return
+      const current = selectedId && visible.includes(selectedId) ? selectedId : visible[0]
+      const index = visible.indexOf(current)
+      const next = visible[Math.min(visible.length - 1, Math.max(0, index + direction))]
+      if (!next) return
+      setSelectedId(next)
+      setSelectedIds([next])
+      anchorRef.current = next
+    },
+    [selectedId, show],
+  )
+
+  const setStandbySelected = useCallback(() => {
+    if (!selectedId || status !== 'open') return
+    send({ type: 'setStandby', cueId: selectedId })
+  }, [selectedId, send, status])
+
+  const playSelected = useCallback(() => {
+    if (!selectedId || status !== 'open') return
+    send({ type: 'playCue', cueId: selectedId })
+  }, [selectedId, send, status])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (settingsOpen) return
       if (event.code === 'Escape' && !event.repeat && cueMenu) {
         event.preventDefault()
         setCueMenu(null)
@@ -556,18 +609,36 @@ export function ControllerApp() {
         deleteSelected()
         return
       }
-      if (event.code === 'Space' && !event.repeat) {
-        event.preventDefault()
-        go()
-      }
-      if (event.code === 'Escape' && !event.repeat) {
-        event.preventDefault()
-        fadeOrCut()
-      }
+      const action = matchShortcut(event, shortcuts)
+      if (!action || event.repeat) return
+      event.preventDefault()
+      if (action === 'go') go()
+      else if (action === 'standby') setStandbySelected()
+      else if (action === 'playCue') playSelected()
+      else if (action === 'selectUp') moveSelection(-1)
+      else if (action === 'selectDown') moveSelection(1)
+      else if (action === 'fadeStop') fadeOrCut()
+      else if (action === 'panic') send({ type: 'panic' })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [copyCues, cueMenu, deleteSelected, fadeOrCut, go, groupSelected, pasteCues, redoShow, undoShow])
+  }, [
+    copyCues,
+    cueMenu,
+    deleteSelected,
+    fadeOrCut,
+    go,
+    groupSelected,
+    moveSelection,
+    pasteCues,
+    playSelected,
+    redoShow,
+    send,
+    setStandbySelected,
+    settingsOpen,
+    shortcuts,
+    undoShow,
+  ])
 
   const targetIds = new Set(standby && show ? actionsOf(show.cues, standby).map((action) => action.outputId) : [])
   const nameOf = (outputId: string) => show?.outputs.find((output) => output.id === outputId)?.name ?? outputId
@@ -754,6 +825,7 @@ export function ControllerApp() {
             <details className="project-menu" ref={projectMenuRef}>
               <summary>Projects</summary>
               <div className="project-panel">
+                <p className="project-hint">One project per client or show. Opening another project stops the outputs, then they catch up.</p>
                 <div className="project-list">
                   {live.projects.map((project) => (
                     <button
@@ -796,6 +868,27 @@ export function ControllerApp() {
               </div>
             </details>
           )}
+          <button type="button" className="text-btn" onClick={() => setSettingsOpen(true)} title="Shortcuts, panels, logs">
+            Settings
+          </button>
+          <a className="text-btn" href="/logs" target="_blank" rel="noreferrer" title="Open SyncLab logs">
+            Logs
+          </a>
+          {!layout.cuesVisible && (
+            <button type="button" className="text-btn" onClick={() => patchLayout({ cuesVisible: true })}>
+              Show cues
+            </button>
+          )}
+          {!layout.inspectorVisible && (
+            <button type="button" className="text-btn" onClick={() => patchLayout({ inspectorVisible: true })}>
+              Show settings
+            </button>
+          )}
+          {!layout.outputsVisible && (
+            <button type="button" className="text-btn" onClick={() => patchLayout({ outputsVisible: true })}>
+              Show outputs
+            </button>
+          )}
         </div>
         <div className="presence">
           {error && <span className="err">{error}</span>}
@@ -825,22 +918,28 @@ export function ControllerApp() {
         </div>
       </header>
 
-      <div className="workspace">
+      <div className="workspace" style={{ gridTemplateColumns: workspaceColumns(layout) }}>
+        {layout.cuesVisible && (
         <aside className="cues">
           <div className="panel-head">
             <h2>Cues{picked.size > 1 ? ` · ${picked.size}` : ''}</h2>
-            <button
-              type="button"
-              className="text-btn"
-              disabled={!!show?.locked}
-              onClick={() => {
-                pendingSelect.current = null
-                selectNew.current = true
-                send({ type: 'addCue' })
-              }}
-            >
-              Add cue
-            </button>
+            <div className="head-actions">
+              <button type="button" className="text-btn" title="Hide cue list" onClick={() => patchLayout({ cuesVisible: false })}>
+                Hide
+              </button>
+              <button
+                type="button"
+                className="text-btn"
+                disabled={!!show?.locked}
+                onClick={() => {
+                  pendingSelect.current = null
+                  selectNew.current = true
+                  send({ type: 'addCue' })
+                }}
+              >
+                Add cue
+              </button>
+            </div>
           </div>
           <div className="cue-tools">
             <button type="button" className="text-btn" disabled={!canGroup} title="Put the selected cues in a group. GO fires them together. Play runs them in order, and each cue keeps its own After this cue." onClick={groupSelected}>
@@ -892,6 +991,7 @@ export function ControllerApp() {
                   <div
                     className={`cue-row${isSelected ? ' is-selected' : ''}${isStandby ? ' is-standby' : ''}${isOsc ? ' is-osc' : ''}${cue.role === 'group' ? ' is-group' : ''}${run ? ' is-running' : ''}${isDragging ? ' is-dragging' : ''}${dropClass}`}
                     data-standby={isStandby ? 'true' : 'false'}
+                    data-selected={isSelected && selectedId === cue.id ? 'true' : 'false'}
                     onContextMenu={(event) => openCueMenu(event, cue.id)}
                     onDragOver={(event) => onCueDragOver(event, cue)}
                     onDragLeave={(event) => {
@@ -1029,7 +1129,16 @@ export function ControllerApp() {
             {show && show.cues.length === 0 && <p className="empty">No cues yet.</p>}
           </div>
         </aside>
+        )}
 
+        {layout.cuesVisible && layout.inspectorVisible && (
+          <PanelResize
+            ariaLabel="Resize cue list"
+            onDrag={(delta) => patchLayout({ cuesWidth: clampPanelWidth(layoutRef.current.cuesWidth + delta) })}
+          />
+        )}
+
+        {layout.inspectorVisible && (
         <main className="inspector">
           {selected && show ? (
             <CueInspector
@@ -1043,6 +1152,7 @@ export function ControllerApp() {
               uploadingId={uploadingId}
               selectedCount={picked.has(selected.id) ? picked.size : 1}
               oscListen={live?.oscListen ?? 0}
+              onHide={() => patchLayout({ inspectorVisible: false })}
               onRename={(name) => send({ type: 'updateCue', cueId: selected.id, name })}
               onUpdate={(patch) => send({ type: 'updateCue', cueId: selected.id, ...patch })}
               onStandby={() => send({ type: 'setStandby', cueId: selected.id })}
@@ -1065,13 +1175,39 @@ export function ControllerApp() {
               onError={setError}
             />
           ) : (
-            <p className="empty">Select a cue, or add one.</p>
+            <>
+              <div className="panel-head">
+                <h2>Cue</h2>
+                <button type="button" className="text-btn" title="Hide cue settings" onClick={() => patchLayout({ inspectorVisible: false })}>
+                  Hide
+                </button>
+              </div>
+              <p className="empty">Select a cue, or add one.</p>
+            </>
           )}
         </main>
+        )}
 
+        {(layout.inspectorVisible || layout.cuesVisible) && layout.outputsVisible && (
+          <PanelResize
+            ariaLabel="Resize outputs"
+            onDrag={(delta) => {
+              if (layoutRef.current.inspectorVisible) {
+                patchLayout({ outputsWidth: clampPanelWidth(layoutRef.current.outputsWidth - delta) })
+              } else {
+                patchLayout({ cuesWidth: clampPanelWidth(layoutRef.current.cuesWidth + delta) })
+              }
+            }}
+          />
+        )}
+
+        {layout.outputsVisible && (
         <aside className="outputs">
           <div className="panel-head">
             <h2>Outputs</h2>
+            <button type="button" className="text-btn" title="Hide outputs" onClick={() => patchLayout({ outputsVisible: false })}>
+              Hide
+            </button>
           </div>
           <div className="output-scroll">
             {show?.outputs.map((output) => {
@@ -1206,58 +1342,70 @@ export function ControllerApp() {
                 Add
               </button>
             </form>
-            <section className="library-block">
-              <div className="library-head">
-                <h2>Library</h2>
-                <label className={`text-btn${show?.locked || uploadingId === 'library' ? ' is-disabled' : ''}`}>
-                  {uploadingId === 'library' ? 'Uploading…' : 'Add'}
-                  <input
-                    type="file"
-                    hidden
-                    accept="image/*,video/*,audio/*,.svg,.webp,.mp4,.webm,.mov,.m4v,.mp3,.wav,.ogg,.m4a,.aac,.flac"
-                    disabled={!!show?.locked || uploadingId === 'library'}
-                    onChange={(event) => {
-                      const file = event.target.files?.[0]
-                      event.target.value = ''
-                      if (file) void uploadLibrary(file)
-                    }}
-                  />
-                </label>
-              </div>
-              {(show?.library.length ?? 0) === 0 && <p className="empty">No media yet. Add a file here, then reuse it from any cue.</p>}
-              <ul className="library-list">
-                {(show?.library ?? []).map((asset) => {
-                  const used = mediaUses(show?.cues ?? [], live?.looks, asset.src)
-                  return (
-                    <li key={asset.id} className="library-item">
-                      {asset.kind === 'image' ? (
-                        <img className="library-thumb" src={asset.src} alt="" />
-                      ) : (
-                        <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? 'Vid' : 'Aud'}</span>
-                      )}
-                      <span className="library-meta">
-                        <span className="library-name" title={asset.fileName}>{asset.fileName}</span>
-                        <span className="library-kind">
-                          {asset.kind} · {formatBytes(asset.bytes)}
-                          {used > 0 ? ` · ${used} in use` : ''}
+            {layout.libraryVisible ? (
+              <section className="library-block">
+                <div className="library-head">
+                  <h2>Library</h2>
+                  <div className="head-actions">
+                    <button type="button" className="text-btn" title="Hide media library" onClick={() => patchLayout({ libraryVisible: false })}>
+                      Hide
+                    </button>
+                    <label className={`text-btn${show?.locked || uploadingId === 'library' ? ' is-disabled' : ''}`}>
+                      {uploadingId === 'library' ? 'Uploading…' : 'Add'}
+                      <input
+                        type="file"
+                        hidden
+                        accept="image/*,video/*,audio/*,.svg,.webp,.mp4,.webm,.mov,.m4v,.mp3,.wav,.ogg,.m4a,.aac,.flac"
+                        disabled={!!show?.locked || uploadingId === 'library'}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0]
+                          event.target.value = ''
+                          if (file) void uploadLibrary(file)
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+                {(show?.library.length ?? 0) === 0 && <p className="empty">No media yet. Add a file here, then reuse it from any cue.</p>}
+                <ul className="library-list">
+                  {(show?.library ?? []).map((asset) => {
+                    const used = mediaUses(show?.cues ?? [], live?.looks, asset.src)
+                    return (
+                      <li key={asset.id} className="library-item">
+                        {asset.kind === 'image' ? (
+                          <img className="library-thumb" src={asset.src} alt="" />
+                        ) : (
+                          <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? 'Vid' : 'Aud'}</span>
+                        )}
+                        <span className="library-meta">
+                          <span className="library-name" title={asset.fileName}>{asset.fileName}</span>
+                          <span className="library-kind">
+                            {asset.kind} · {formatBytes(asset.bytes)}
+                            {used > 0 ? ` · ${used} in use` : ''}
+                          </span>
                         </span>
-                      </span>
-                      <button
-                        type="button"
-                        className="text-btn danger"
-                        disabled={!!show?.locked || used > 0}
-                        title={used > 0 ? 'This file is still used. Take it off those cues first.' : 'Remove from the library'}
-                        onClick={() => void removeAsset(asset.id, asset.fileName)}
-                      >
-                        Remove
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            </section>
+                        <button
+                          type="button"
+                          className="text-btn danger"
+                          disabled={!!show?.locked || used > 0}
+                          title={used > 0 ? 'This file is still used. Take it off those cues first.' : 'Remove from the library'}
+                          onClick={() => void removeAsset(asset.id, asset.fileName)}
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </section>
+            ) : (
+              <button type="button" className="text-btn library-restore" onClick={() => patchLayout({ libraryVisible: true })}>
+                Show library
+              </button>
+            )}
           </div>
         </aside>
+        )}
       </div>
 
       {menuCue && cueMenu && show && (
@@ -1317,13 +1465,56 @@ export function ControllerApp() {
             <p className="warn-line">{warningsFor(standby, show.cues, show.outputs, live?.midiPorts ?? []).join(' · ')}</p>
           )}
           {fadingUntil !== null && fadingUntil > now + skew && <p className="warn-line">Fading out</p>}
-          <p className="muted-line">Space fires · Esc fades, Esc again cuts · rev {live?.revision ?? 0}</p>
+          <p className="muted-line">
+            {formatBinding(shortcuts.go)} GO · {formatBinding(shortcuts.selectUp)}/{formatBinding(shortcuts.selectDown)} select ·{' '}
+            {formatBinding(shortcuts.standby)} standby · {formatBinding(shortcuts.playCue)} play · {formatBinding(shortcuts.fadeStop)} fade · rev{' '}
+            {live?.revision ?? 0}
+          </p>
         </div>
         <button type="button" className="panic" disabled={status !== 'open'} onClick={() => send({ type: 'panic' })}>
           Panic
         </button>
       </footer>
+
+      {settingsOpen && (
+        <SettingsDialog
+          shortcuts={shortcuts}
+          layout={layout}
+          onShortcuts={setShortcuts}
+          onLayout={setLayout}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
     </div>
+  )
+}
+
+function PanelResize({ ariaLabel, onDrag }: { ariaLabel: string; onDrag: (deltaX: number) => void }) {
+  return (
+    <div
+      className="panel-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={ariaLabel}
+      onPointerDown={(event) => {
+        event.preventDefault()
+        const target = event.currentTarget
+        target.setPointerCapture(event.pointerId)
+        let last = event.clientX
+        const move = (next: PointerEvent) => {
+          const delta = next.clientX - last
+          last = next.clientX
+          onDrag(delta)
+        }
+        const up = () => {
+          target.releasePointerCapture(event.pointerId)
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }}
+    />
   )
 }
 
@@ -1494,6 +1685,7 @@ function CueInspector({
   uploadingId,
   selectedCount,
   oscListen,
+  onHide,
   onRename,
   onUpdate,
   onStandby,
@@ -1515,6 +1707,7 @@ function CueInspector({
   uploadingId: string | null
   selectedCount: number
   oscListen: number
+  onHide?: () => void
   onRename: (name: string) => void
   onUpdate: (patch: {
     continue?: CueContinue
@@ -1573,6 +1766,11 @@ function CueInspector({
       <div className="panel-head">
         <h2>{isGroupCue ? 'Group' : 'Cue'}</h2>
         <div className="head-actions">
+          {onHide && (
+            <button type="button" className="text-btn" title="Hide cue settings" onClick={onHide}>
+              Hide
+            </button>
+          )}
           <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
             Set standby
           </button>

@@ -9,6 +9,7 @@ import multer from 'multer'
 import { WebSocketServer } from 'ws'
 import { isUdpPort } from '../shared/protocol'
 import { Hub } from './hub'
+import { showLog } from './log'
 import { MEDIA_EXT } from './media-files'
 import { ProjectLibrary } from './projects'
 import { extractProjectZip, writeZip } from './zip'
@@ -95,6 +96,34 @@ export async function startServer(options: { port: number; host: string; dataDir
     const address = server.address()
     const port = typeof address === 'object' && address ? address.port : options.port
     res.json({ hosts: lanHosts(), port })
+  })
+
+  app.get('/api/logs', (req, res) => {
+    const after = Number(req.query.after ?? 0)
+    const limit = Number(req.query.limit ?? 200)
+    res.json({
+      entries: showLog.recent(Number.isFinite(limit) ? limit : 200, Number.isFinite(after) ? after : 0),
+    })
+  })
+
+  app.get('/api/logs/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('Connection', 'keep-alive')
+    res.flushHeaders?.()
+    for (const entry of showLog.recent(50)) {
+      res.write(`data: ${JSON.stringify(entry)}\n\n`)
+    }
+    const unsubscribe = showLog.subscribe((entry) => {
+      res.write(`data: ${JSON.stringify(entry)}\n\n`)
+    })
+    const heartbeat = setInterval(() => {
+      res.write(': ping\n\n')
+    }, 15000)
+    req.on('close', () => {
+      clearInterval(heartbeat)
+      unsubscribe()
+    })
   })
 
   app.post('/api/projects', (req, res) => {
@@ -214,7 +243,7 @@ export async function startServer(options: { port: number; host: string; dataDir
       try {
         hub.handle(conn, raw)
       } catch (err) {
-        console.error(err)
+        showLog.error(err instanceof Error ? err.message : 'WebSocket handler failed')
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'rejected', reason: 'Server error' }))
       }
     })
@@ -301,14 +330,14 @@ if (invokedDirectly()) {
   const host = process.env.HOST ?? '0.0.0.0'
   startServer({ port, host, dataDir })
     .then((running) => {
-      console.log(`SyncLab show server listening on ${running.port}`)
+      showLog.info(`Show server listening on ${running.port}`)
       const hosts = lanHosts()
-      if (hosts.length === 0) console.log(`  http://127.0.0.1:${running.port}`)
-      for (const item of hosts) console.log(`  http://${item}:${running.port}`)
-      console.log('During development, open the controller on the Vite port (5178).')
+      if (hosts.length === 0) showLog.info(`  http://127.0.0.1:${running.port}`)
+      for (const item of hosts) showLog.info(`  http://${item}:${running.port}`)
+      showLog.info('Logs page: /logs · During development, open the controller on Vite port 5178')
     })
     .catch((err: unknown) => {
-      console.error(err)
+      showLog.error(err instanceof Error ? err.stack || err.message : String(err))
       process.exit(1)
     })
 }

@@ -82,6 +82,7 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 .err { color: var(--danger); }
 
 .workspace {
+  position: relative;
   min-height: 0;
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr) 320px;
@@ -93,6 +94,143 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
   background: var(--panel);
 }
 .cues, .inspector { border-right: 1px solid var(--line); }
+.panel-resize {
+  width: 6px;
+  margin: 0 -1px;
+  cursor: col-resize;
+  background: transparent;
+  position: relative;
+  z-index: 2;
+  touch-action: none;
+}
+.panel-resize::after {
+  content: '';
+  position: absolute;
+  inset: 0 2px;
+  background: var(--line);
+  opacity: 0.7;
+}
+.panel-resize:hover::after,
+.panel-resize:focus-visible::after {
+  background: var(--amber);
+  opacity: 1;
+}
+.library-restore { margin: 8px 14px 14px; align-self: flex-start; }
+a.text-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+a.text-btn:hover { color: var(--text); background: var(--panel-2); }
+.project-hint {
+  margin: 0 0 6px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.55);
+}
+.modal {
+  width: min(520px, 100%);
+  max-height: min(84vh, 720px);
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.45);
+}
+.modal-head, .modal-body { padding: 14px 16px; }
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.settings-section { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
+.settings-section h3 {
+  margin: 0;
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.settings-checks { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+.shortcut-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.shortcut-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.shortcut-bind {
+  min-width: 120px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #0c1014;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+}
+.shortcut-bind.is-listening {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+.logs-app {
+  height: 100%;
+  display: grid;
+  grid-template-rows: 56px minmax(0, 1fr);
+  background: var(--bg);
+}
+.logs-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: #10151b;
+}
+.logs-top .brand { gap: 10px; }
+.logs-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.logs-filter {
+  width: min(220px, 40vw);
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #0c1014;
+}
+.logs-stream {
+  margin: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.log-line { display: grid; grid-template-columns: 72px 52px minmax(0, 1fr); gap: 10px; }
+.log-time, .log-level { color: var(--muted); }
+.log-line.level-warn .log-level, .log-line.level-warn .log-msg { color: var(--amber); }
+.log-line.level-error .log-level, .log-line.level-error .log-msg { color: var(--danger); }
 .panel-head, .output-title, .head-actions, .out-links, .add-action, .add-output, .media-options, .arg-row {
   display: flex;
   align-items: center;
@@ -554,7 +692,8 @@ label.text-btn.is-disabled { opacity: 0.4; cursor: not-allowed; }
 
 @media (max-width: 980px) {
   .app { height: auto; min-height: 100%; }
-  .workspace { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: 1fr !important; }
+  .panel-resize { display: none; }
   .cues, .inspector { border-right: 0; border-bottom: 1px solid var(--line); }
   .cue-scroll { max-height: 280px; }
   .transport { grid-template-columns: 1fr; }

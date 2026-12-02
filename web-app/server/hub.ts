@@ -37,6 +37,7 @@ import {
   standbyAfterDelete,
   ungroupCueIds,
 } from '../shared/cue-list'
+import { showLog } from './log'
 import { MidiBus } from './midi'
 import { acceptOscPress, OscListener, OscSender, type OscInArg } from './osc'
 import { type ProjectLibrary } from './projects'
@@ -322,11 +323,11 @@ export class Hub {
     if (msg.role === 'controller') {
       conn.role = 'controller'
       conn.name = msg.name || 'Operator'
-      console.log(`controller joined: ${conn.name}`)
+      showLog.info(`controller joined: ${conn.name}`)
     } else {
       conn.role = 'output'
       conn.outputId = msg.outputId
-      console.log(`output joined: ${msg.outputId}`)
+      showLog.info(`output joined: ${msg.outputId}`)
       this.send(conn, { type: 'sync', look: this.data.looks[msg.outputId] ?? null })
       this.sendArm(conn)
     }
@@ -359,7 +360,7 @@ export class Hub {
     } else if (!interrupted && successorId !== null && cue.continue === 'follow') {
       this.armFollow(cue, successorId)
     }
-    console.log(`GO "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    showLog.info(`GO "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
     this.commit({ arm: true })
   }
 
@@ -379,7 +380,7 @@ export class Hub {
     this.clearFade()
     const goAt = Date.now() + GO_LEAD_MS + (cue.preWaitMs ?? 0)
     const fired = this.dispatchCue(cue, goAt)
-    console.log(`GO "${cue.name}" standby held -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    showLog.info(`PLAY "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
     this.commit({ arm: blocksNext || groupHeld })
   }
 
@@ -414,7 +415,7 @@ export class Hub {
         for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
       }
     }
-    console.log(`STOP "${cue.name}"`)
+    showLog.info(`STOP "${cue.name}"`)
     this.commit({ arm: true })
   }
 
@@ -461,7 +462,7 @@ export class Hub {
       if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
-    console.log('PANIC')
+    showLog.warn('PANIC')
     for (const conn of this.conns) {
       if (conn.role === 'output') this.send(conn, { type: 'panic' })
     }
@@ -483,7 +484,7 @@ export class Hub {
     this.clearDeviceTimers()
     const doneAt = Date.now() + ms
     this.fadingUntil = doneAt
-    console.log(`FADE ${ms}ms`)
+    showLog.info(`FADE ${ms}ms`)
     for (const conn of this.conns) {
       if (conn.role === 'output') this.send(conn, { type: 'fadeOut', doneAt })
     }
@@ -499,7 +500,7 @@ export class Hub {
     if (this.fadingUntil === null) return
     this.fadingUntil = null
     this.data.looks = {}
-    console.log('FADE done')
+    showLog.info('FADE done')
     for (const conn of this.conns) {
       if (conn.role === 'output') this.send(conn, { type: 'panic' })
     }
@@ -543,13 +544,15 @@ export class Hub {
   private setLocked(locked: boolean): void {
     if (!!this.data.locked === locked) return
     this.data.locked = locked
-    console.log(locked ? 'SHOW locked' : 'SHOW unlocked')
+    showLog.info(locked ? 'SHOW locked' : 'SHOW unlocked')
     this.commit()
   }
 
   private setStandby(cueId: string): void {
-    if (!this.data.cues.some((cue) => cue.id === cueId)) return
+    const cue = this.data.cues.find((item) => item.id === cueId)
+    if (!cue) return
     if (this.data.standbyCueId === cueId) return
+    showLog.info(`Standby "${cue.name}"`)
     this.clearAuto()
     this.data.standbyCueId = cueId
     this.commit({ arm: true })
@@ -660,21 +663,21 @@ export class Hub {
       if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
       const cueId = this.data.standbyCueId
       if (!cueId) return
-      console.log(`OSC ${path} GO`)
+      showLog.info(`OSC ${path} GO`)
       this.oscCueId = cueId
       this.go(cueId)
       return
     }
     if (path === '/synclab/panic' || path === '/panic') {
       if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-      console.log(`OSC ${path} PANIC`)
+      showLog.info(`OSC ${path} PANIC`)
       this.panic()
       return
     }
     const fromPath = cueFromOscPath(this.data.cues, path)
     if (fromPath) {
       if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-      console.log(`OSC ${path} "${fromPath.name}"`)
+      showLog.info(`OSC ${path} "${fromPath.name}"`)
       this.oscCueId = fromPath.id
       this.fireCue(fromPath.id)
       return
@@ -683,7 +686,7 @@ export class Hub {
       if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
       const cue = cueFromOscArgs(this.data.cues, args)
       if (!cue) return
-      console.log(`OSC ${path} "${cue.name}"`)
+      showLog.info(`OSC ${path} "${cue.name}"`)
       this.oscCueId = cue.id
       this.fireCue(cue.id)
       return
@@ -691,7 +694,7 @@ export class Hub {
     const custom = this.data.cues.find((cue) => cue.oscTrigger === path)
     if (!custom) return
     if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-    console.log(`OSC ${path} "${custom.name}"`)
+    showLog.info(`OSC ${path} "${custom.name}"`)
     this.oscCueId = custom.id
     if (custom.oscTriggerStandby) this.fireCue(custom.id)
     else this.playCueOnly(custom.id)
@@ -997,7 +1000,7 @@ export class Hub {
       this.armGroupAuto(groupId, successorId, goAt + (cue.autoAfterMs ?? 0) + nextPreWait)
     } else if (cue.continue === 'follow') this.armGroupFollow(groupId, cue, successorId)
     else this.groupRuns.set(groupId, { groupId, nextCueId: successorId, pending: null, timer: null })
-    console.log(`GROUP "${this.cue(groupId)?.name ?? groupId}" "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
+    showLog.info(`GROUP "${this.cue(groupId)?.name ?? groupId}" "${cue.name}" -> ${fired.join(', ') || 'no outputs'} @ ${goAt}`)
     this.commit()
   }
 
@@ -1018,7 +1021,7 @@ export class Hub {
         for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
       }
     }
-    console.log(`STOP "${cue.name}"`)
+    showLog.info(`STOP "${cue.name}"`)
     this.commit({ arm: true })
   }
 
@@ -1331,6 +1334,8 @@ export class Hub {
     if (id === this.store.activeId) return true
     this.stopOutputs()
     if (!this.store.open(id)) return false
+    const name = this.store.list().find((item) => item.id === id)?.name ?? id
+    showLog.info(`Opened project "${name}"`)
     this.noteProject()
     this.pushLooks()
     return true
@@ -1338,17 +1343,20 @@ export class Hub {
 
   createProject(name?: string): { id: string; name: string } {
     const info = this.store.create(name)
+    showLog.info(`Created project "${info.name}"`)
     this.openProject(info.id)
     return info
   }
 
   deleteProject(id: string): string | null {
     if (this.store.list().length <= 1) return 'Keep at least one project'
+    const label = this.store.list().find((item) => item.id === id)?.name ?? id
     const active = this.store.activeId === id
     if (active) this.stopOutputs()
     const result = this.store.remove(id)
     if (!result.ok) return result.error
     this.histories.delete(id)
+    showLog.info(`Deleted project "${label}"`)
     if (result.switched) {
       this.noteProject()
       this.pushLooks()
