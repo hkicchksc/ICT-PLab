@@ -6,9 +6,11 @@ import {
   followMaster,
   isCueTriggerAddress,
   isOscAddress,
+  isCueControl,
   mediaKindsFor,
   midiBytes,
   midiPanicBytes,
+  oscMessageSummary,
   outputKindOf,
   parseClientMessage,
   reduceLook,
@@ -20,6 +22,7 @@ import {
   type MediaAsset,
   type MediaKind,
   type OscArg,
+  type OscMessage,
   type OutputDef,
   type OutputKind,
   type OutputLook,
@@ -47,6 +50,7 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
   'renameShow',
   'addOutput',
   'updateOutput',
+  'updateOscEmergency',
   'renameOutput',
   'removeOutput',
   'addCue',
@@ -80,6 +84,8 @@ interface ShowEdit {
   outputs: OutputDef[]
   cues: Cue[]
   library: MediaAsset[]
+  oscPanic: OscMessage[]
+  oscHardStop: OscMessage[]
 }
 
 interface EditHistory {
@@ -98,34 +104,100 @@ interface Conn {
   ws: SocketLike
   role: 'pending' | 'controller' | 'output'
   name: string
+  /** Stable id for the browser tab that owns this connection. */
+  clientId: string | null
+  /** Project this connection is editing or playing. */
+  projectId: string | null
   outputId: string | null
   armCueId: string | null
   armReady: boolean
 }
 
+/** Live playback and undo for one project. Several of these can be open at once. */
+interface Room {
+  id: string
+  revision: number
+  autoTimer: ReturnType<typeof setTimeout> | null
+  fadeTimer: ReturnType<typeof setTimeout> | null
+  fadingUntil: number | null
+  pendingAuto: PendingAuto | null
+  groupRuns: Map<string, ActiveGroupRun>
+  deviceJobs: { timer: ReturnType<typeof setTimeout>; cueId: string }[]
+  sent: Map<string, string>
+  oscCueId: string | null
+  soloPlay: Set<string>
+  history: EditHistory
+}
+
 export class Hub {
   private conns: Conn[] = []
-  private revision = 1
-  private autoTimer: ReturnType<typeof setTimeout> | null = null
-  private fadeTimer: ReturnType<typeof setTimeout> | null = null
-  private fadingUntil: number | null = null
-  private pendingAuto: PendingAuto | null = null
-  private readonly groupRuns = new Map<string, ActiveGroupRun>()
-  private readonly deviceJobs: { timer: ReturnType<typeof setTimeout>; cueId: string }[] = []
-  private readonly sent = new Map<string, string>()
+  private readonly rooms = new Map<string, Room>()
+  private room!: Room
   private readonly osc = new OscSender()
-  private readonly oscIn = new OscListener((address, args) => this.onOsc(address, args))
+  private readonly oscIn = new OscListener((address, args) => {
+    const room = this.rooms.get(this.store.activeId)
+    if (!room) return
+    this.enter(room, () => this.onOsc(address, args))
+  })
   private readonly oscGap = new Map<string, number>()
   private readonly oscHeld = new Map<string, boolean>()
-  private oscCueId: string | null = null
-  /** Cues started with play or stop. Their "After this cue" action must not run. */
-  private readonly soloPlay = new Set<string>()
   private readonly midi = new MidiBus()
   private midiPorts: string[] = []
   private midiWatch: ReturnType<typeof setInterval> | null = null
-  private readonly histories = new Map<string, EditHistory>()
+
+  private get revision(): number {
+    return this.room.revision
+  }
+  private set revision(value: number) {
+    this.room.revision = value
+  }
+  private get autoTimer(): ReturnType<typeof setTimeout> | null {
+    return this.room.autoTimer
+  }
+  private set autoTimer(value: ReturnType<typeof setTimeout> | null) {
+    this.room.autoTimer = value
+  }
+  private get fadeTimer(): ReturnType<typeof setTimeout> | null {
+    return this.room.fadeTimer
+  }
+  private set fadeTimer(value: ReturnType<typeof setTimeout> | null) {
+    this.room.fadeTimer = value
+  }
+  private get fadingUntil(): number | null {
+    return this.room.fadingUntil
+  }
+  private set fadingUntil(value: number | null) {
+    this.room.fadingUntil = value
+  }
+  private get pendingAuto(): PendingAuto | null {
+    return this.room.pendingAuto
+  }
+  private set pendingAuto(value: PendingAuto | null) {
+    this.room.pendingAuto = value
+  }
+  private get groupRuns(): Map<string, ActiveGroupRun> {
+    return this.room.groupRuns
+  }
+  private get deviceJobs(): { timer: ReturnType<typeof setTimeout>; cueId: string }[] {
+    return this.room.deviceJobs
+  }
+  private get sent(): Map<string, string> {
+    return this.room.sent
+  }
+  private get oscCueId(): string | null {
+    return this.room.oscCueId
+  }
+  private set oscCueId(value: string | null) {
+    this.room.oscCueId = value
+  }
+  /** Cues started with play or stop. Their "After this cue" action must not run. */
+  private get soloPlay(): Set<string> {
+    return this.room.soloPlay
+  }
 
   constructor(private readonly store: ProjectLibrary) {
+    this.pin(this.ensureRoom(this.store.activeId))
+    this.noteProject()
     this.midiPorts = this.midi.list()
     this.syncMidiPorts()
     this.midiWatch = setInterval(() => {
@@ -133,18 +205,21 @@ export class Hub {
       if (next.length === this.midiPorts.length && next.every((name, index) => name === this.midiPorts[index])) return
       this.midiPorts = next
       this.syncMidiPorts()
-      this.broadcastState()
+      this.broadcastAll()
     }, 2000)
     this.midiWatch.unref()
-    this.noteProject()
     this.sweepMedia()
   }
 
   dispose(): void {
-    this.clearAuto()
-    this.clearGroupRuns()
-    this.clearFade()
-    this.clearDeviceTimers()
+    for (const room of [...this.rooms.values()]) {
+      this.enter(room, () => {
+        this.clearAuto()
+        this.clearGroupRuns()
+        this.clearFade()
+        this.clearDeviceTimers()
+      })
+    }
     if (this.midiWatch) clearInterval(this.midiWatch)
     this.midiWatch = null
     this.osc.close()
@@ -165,6 +240,8 @@ export class Hub {
       ws,
       role: 'pending',
       name: 'Operator',
+      clientId: null,
+      projectId: null,
       outputId: null,
       armCueId: null,
       armReady: false,
@@ -174,9 +251,12 @@ export class Hub {
   }
 
   remove(conn: Conn): void {
+    const projectId = conn.projectId
     const before = this.conns.length
     this.conns = this.conns.filter((item) => item !== conn)
-    if (this.conns.length !== before && conn.role !== 'pending') this.broadcastState()
+    if (this.conns.length === before || conn.role === 'pending') return
+    const room = projectId ? this.rooms.get(projectId) : undefined
+    if (room) this.enter(room, () => this.broadcastState())
   }
 
   handle(conn: Conn, raw: unknown): void {
@@ -189,6 +269,8 @@ export class Hub {
       this.reject(conn, 'Say hello first')
       return
     }
+    const projectId = conn.projectId && this.store.has(conn.projectId) ? conn.projectId : this.store.activeId
+    this.enter(this.ensureRoom(projectId), () => {
     if (this.data.locked && EDIT_TYPES.has(msg.type)) {
       this.reject(conn, 'Show is locked')
       return
@@ -249,6 +331,7 @@ export class Hub {
         if (!msg.name) return this.reject(conn, 'Name is required')
         this.data.name = msg.name
         this.commit()
+        this.broadcastAll()
         return
       case 'addOutput':
         if (!msg.name) return this.reject(conn, 'Name is required')
@@ -256,6 +339,9 @@ export class Hub {
         return
       case 'updateOutput':
         this.updateOutput(msg)
+        return
+      case 'updateOscEmergency':
+        this.updateOscEmergency(msg)
         return
       case 'renameOutput': {
         if (!msg.name) return this.reject(conn, 'Name is required')
@@ -312,6 +398,7 @@ export class Hub {
       default:
         return
     }
+    })
   }
 
   private get data() {
@@ -323,13 +410,28 @@ export class Hub {
     if (msg.role === 'controller') {
       conn.role = 'controller'
       conn.name = msg.name || 'Operator'
+      conn.clientId = msg.clientId ?? null
+      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
+      conn.projectId = requested
       showLog.info(`controller joined: ${conn.name}`)
+      if (requested !== this.room.id) {
+        this.enter(this.ensureRoom(requested), () => this.broadcastState())
+        return
+      }
     } else {
       conn.role = 'output'
       conn.outputId = msg.outputId
+      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
+      conn.projectId = requested
       showLog.info(`output joined: ${msg.outputId}`)
-      this.send(conn, { type: 'sync', look: this.data.looks[msg.outputId] ?? null })
-      this.sendArm(conn)
+      const join = () => {
+        this.send(conn, { type: 'sync', look: this.data.looks[msg.outputId] ?? null })
+        this.sendArm(conn)
+        this.broadcastState()
+      }
+      if (requested !== this.room.id) this.enter(this.ensureRoom(requested), join)
+      else join()
+      return
     }
     this.broadcastState()
   }
@@ -385,11 +487,11 @@ export class Hub {
   }
 
   /** Cut this cue's outputs. Standby stays put, and After this cue does not run. Stopping a group ends only that group's sequence. */
-  private stopCue(cueId: string): void {
+  private stopCue(cueId: string, quiet = false): void {
     const cue = this.cue(cueId)
     if (!cue) return
     if (cue.role === 'group') {
-      this.stopGroup(cue)
+      this.stopGroup(cue, quiet)
       return
     }
     const outputIds = Object.entries(this.data.looks)
@@ -401,7 +503,7 @@ export class Hub {
     if (blocksNext) this.clearAuto()
     const groupHeld = this.silenceGroupAfter(cueId)
     if (!outputIds.length) {
-      if (groupHeld) this.commit()
+      if (groupHeld && !quiet) this.commit()
       return
     }
     this.clearDeviceTimers(cueId)
@@ -416,18 +518,30 @@ export class Hub {
       }
     }
     showLog.info(`STOP "${cue.name}"`)
-    this.commit({ arm: true })
+    if (!quiet) this.commit({ arm: true })
   }
 
-  private dispatchCue(cue: Cue, goAt: number): string[] {
+  private dispatchCue(cue: Cue, goAt: number, seen?: Set<string>): string[] {
+    const chain = seen ?? new Set<string>()
+    if (chain.has(cue.id)) return []
+    chain.add(cue.id)
     const groups = new Map<string, CueAction[]>()
+    const controls: CueAction[] = []
     const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
     for (const source of sources) for (const action of source.actions) {
+      if (isCueControl(action.kind)) {
+        controls.push(action)
+        continue
+      }
       const output = this.data.outputs.find((item) => item.id === action.outputId)
       if (!output || !mediaKindsFor(outputKindOf(output)).includes(action.kind)) continue
       const list = groups.get(action.outputId) ?? []
       list.push(action)
       groups.set(action.outputId, list)
+    }
+    for (const action of controls) {
+      if (action.kind !== 'stopCue' || !action.targetCueId || action.targetCueId === cue.id) continue
+      this.stopCue(action.targetCueId, true)
     }
     const fired: string[] = []
     for (const [outputId, actions] of groups) {
@@ -448,10 +562,19 @@ export class Hub {
       else delete this.data.looks[outputId]
       this.sendOutput(outputId, { type: 'fire', cueId: cue.id, goAt, actions })
     }
+    for (const action of controls) {
+      if (action.kind !== 'playCue' || !action.targetCueId || chain.has(action.targetCueId)) continue
+      const target = this.cue(action.targetCueId)
+      if (!target) continue
+      for (const name of this.dispatchCue(target, goAt, chain)) {
+        if (!fired.includes(name)) fired.push(name)
+      }
+    }
     return fired
   }
 
-  private panic(): void {
+  /** Panic button / OSC panic. Esc cut and fade-done use Hard stop OSC instead. */
+  private panic(osc: 'panic' | 'hardStop' = 'panic'): void {
     this.clearAuto()
     this.clearGroupRuns()
     this.clearFade()
@@ -462,21 +585,20 @@ export class Hub {
       if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
-    showLog.warn('PANIC')
-    for (const conn of this.conns) {
-      if (conn.role === 'output') this.send(conn, { type: 'panic' })
-    }
+    this.sendOscEmergency(osc)
+    showLog.warn(osc === 'hardStop' ? 'HARD STOP' : 'PANIC')
+    this.eachOutput((conn) => this.send(conn, { type: 'panic' }))
     this.commit({ arm: true })
   }
 
   private fadeStop(): void {
     if (this.fadingUntil !== null && this.fadingUntil > Date.now()) {
-      this.panic()
+      this.panic('hardStop')
       return
     }
     const ms = this.fadeDuration()
     if (ms <= 0) {
-      this.panic()
+      this.panic('hardStop')
       return
     }
     this.clearAuto()
@@ -485,13 +607,11 @@ export class Hub {
     const doneAt = Date.now() + ms
     this.fadingUntil = doneAt
     showLog.info(`FADE ${ms}ms`)
-    for (const conn of this.conns) {
-      if (conn.role === 'output') this.send(conn, { type: 'fadeOut', doneAt })
-    }
-    this.fadeTimer = setTimeout(() => {
+    this.eachOutput((conn) => this.send(conn, { type: 'fadeOut', doneAt }))
+    this.fadeTimer = setTimeout(this.later(() => {
       this.fadeTimer = null
       this.finishFade()
-    }, ms)
+    }), ms)
     this.revision += 1
     this.broadcastState()
   }
@@ -500,11 +620,29 @@ export class Hub {
     if (this.fadingUntil === null) return
     this.fadingUntil = null
     this.data.looks = {}
-    showLog.info('FADE done')
-    for (const conn of this.conns) {
-      if (conn.role === 'output') this.send(conn, { type: 'panic' })
+    this.sent.clear()
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
+      for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
+    this.sendOscEmergency('hardStop')
+    showLog.info('FADE done')
+    this.eachOutput((conn) => this.send(conn, { type: 'panic' }))
     this.commit({ arm: true })
+  }
+
+  /** Fan out configured address patterns to every OSC output. */
+  private sendOscEmergency(kind: 'panic' | 'hardStop'): void {
+    const messages = kind === 'panic' ? this.data.oscPanic : this.data.oscHardStop
+    if (!messages?.length) return
+    const jobs = messages.filter((message) => isOscAddress(message.address))
+    if (!jobs.length) return
+    const summary = jobs.map(oscMessageSummary).join(' · ')
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'osc' || !output.host || !output.port) continue
+      for (const job of jobs) this.osc.send(output.host, output.port, job.address, job.args ?? [])
+      this.sent.set(output.id, summary)
+    }
   }
 
   private fadeDuration(): number {
@@ -612,6 +750,9 @@ export class Hub {
   private pasteCues(afterCueId: string | null, cues: Cue[]): void {
     const incoming = readCueList(cues, this.data.outputs)
     if (incoming.length === 0) return
+    for (const cue of incoming) for (const action of cue.actions) {
+      if (action.src) action.src = canonicalMediaSrc(action.src)
+    }
     const next = pasteCueList(this.data.cues, afterCueId, incoming, () => randomUUID())
     if (next.ids.length === 0) return
     this.data.cues = next.cues
@@ -766,10 +907,43 @@ export class Hub {
     if (changed) this.commit({ arm: true })
   }
 
+  private updateOscEmergency(msg: Extract<ClientMessage, { type: 'updateOscEmergency' }>): void {
+    let changed = false
+    if (msg.oscPanic !== undefined) {
+      const next = msg.oscPanic
+      const prev = this.data.oscPanic ?? []
+      if (JSON.stringify(prev) !== JSON.stringify(next)) {
+        if (next.length > 0) this.data.oscPanic = structuredClone(next)
+        else delete this.data.oscPanic
+        changed = true
+      }
+    }
+    if (msg.oscHardStop !== undefined) {
+      const next = msg.oscHardStop
+      const prev = this.data.oscHardStop ?? []
+      if (JSON.stringify(prev) !== JSON.stringify(next)) {
+        if (next.length > 0) this.data.oscHardStop = structuredClone(next)
+        else delete this.data.oscHardStop
+        changed = true
+      }
+    }
+    if (changed) this.commit()
+  }
+
   private addAction(cueId: string, outputId: string, kind: CueAction['kind']): void {
     const cue = this.cue(cueId)
+    if (!cue || cue.role === 'group') return
+    if (isCueControl(kind)) {
+      const action: CueAction = { id: randomUUID(), outputId: '', kind }
+      const index = this.data.cues.findIndex((item) => item.id === cue.id)
+      const target = this.data.cues.slice(index + 1).find((item) => item.id !== cue.id) ?? this.data.cues.find((item) => item.id !== cue.id)
+      if (target) action.targetCueId = target.id
+      cue.actions.push(action)
+      this.commit({ arm: true })
+      return
+    }
     const output = this.data.outputs.find((item) => item.id === outputId)
-    if (!cue || cue.role === 'group' || !output || !mediaKindsFor(outputKindOf(output)).includes(kind)) return
+    if (!output || !mediaKindsFor(outputKindOf(output)).includes(kind)) return
     const action: CueAction = { id: randomUUID(), outputId, kind }
     this.applyKindDefaults(action)
     cue.actions.push(action)
@@ -780,7 +954,8 @@ export class Hub {
     const cue = this.cue(cueId)
     const action = cue?.actions.find((item) => item.id === actionId)
     if (!cue || !action) return
-    if (patch.outputId) {
+    const control = isCueControl(action.kind)
+    if (patch.outputId && !control) {
       const output = this.data.outputs.find((item) => item.id === patch.outputId)
       if (output) {
         action.outputId = output.id
@@ -788,12 +963,21 @@ export class Hub {
       }
     }
     const output = this.data.outputs.find((item) => item.id === action.outputId)
-    if (patch.kind && patch.kind !== action.kind && output && mediaKindsFor(outputKindOf(output)).includes(patch.kind)) {
-      this.applyKindDefaults(action, patch.kind)
+    if (patch.kind && patch.kind !== action.kind) {
+      if (control && isCueControl(patch.kind)) action.kind = patch.kind
+      else if (!control && output && mediaKindsFor(outputKindOf(output)).includes(patch.kind)) this.applyKindDefaults(action, patch.kind)
+    }
+    if (isCueControl(action.kind)) {
+      if ('targetCueId' in patch) {
+        if (!patch.targetCueId) delete action.targetCueId
+        else if (patch.targetCueId !== cue.id && this.cue(patch.targetCueId)) action.targetCueId = patch.targetCueId
+      }
+      this.commit({ arm: true })
+      return
     }
     if (action.kind === 'image' || action.kind === 'video' || action.kind === 'audio' || action.kind === 'webpage') {
       if ('src' in patch) {
-        if (patch.src) action.src = patch.src
+        if (patch.src) action.src = canonicalMediaSrc(patch.src)
         else delete action.src
       }
       if ('fileName' in patch) {
@@ -867,6 +1051,7 @@ export class Hub {
     delete action.fadeOthers
     delete action.durationMs
     delete action.titleText
+    delete action.targetCueId
     if (kind === 'video' || kind === 'audio') {
       action.loop = false
       action.volume = 1
@@ -922,11 +1107,11 @@ export class Hub {
       run()
       return
     }
-    const job = { cueId, timer: setTimeout(() => {
+    const job = { cueId, timer: setTimeout(this.later(() => {
       const index = this.deviceJobs.indexOf(job)
       if (index >= 0) this.deviceJobs.splice(index, 1)
       run()
-    }, delay) }
+    }), delay) }
     this.deviceJobs.push(job)
   }
 
@@ -945,8 +1130,12 @@ export class Hub {
 
   private syncMidiPorts(): void {
     const wanted = new Set<string>()
-    for (const output of this.data.outputs) {
-      if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) wanted.add(output.midiPort)
+    for (const room of this.rooms.values()) {
+      const data = this.store.dataFor(room.id)
+      if (!data) continue
+      for (const output of data.outputs) {
+        if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) wanted.add(output.midiPort)
+      }
     }
     this.midi.retain(wanted)
   }
@@ -1004,7 +1193,7 @@ export class Hub {
     this.commit()
   }
 
-  private stopGroup(cue: Cue): void {
+  private stopGroup(cue: Cue, quiet = false): void {
     this.clearGroupRun(cue.id)
     const owned = new Set([cue.id, ...this.childrenOf(cue.id).map((item) => item.id)])
     const outputIds = Object.entries(this.data.looks)
@@ -1022,7 +1211,7 @@ export class Hub {
       }
     }
     showLog.info(`STOP "${cue.name}"`)
-    this.commit({ arm: true })
+    if (!quiet) this.commit({ arm: true })
   }
 
   private childrenOf(groupId: string): Cue[] {
@@ -1070,11 +1259,11 @@ export class Hub {
   private armGroupAuto(groupId: string, cueId: string, goAt: number): void {
     this.clearGroupTimer(groupId)
     const delay = Math.max(0, goAt - GO_LEAD_MS - Date.now())
-    const timer = setTimeout(() => {
+    const timer = setTimeout(this.later(() => {
       const run = this.groupRuns.get(groupId)
       if (run?.timer === timer) run.timer = null
       this.fireGroupCue(groupId, cueId, goAt)
-    }, delay)
+    }), delay)
     this.groupRuns.set(groupId, { groupId, nextCueId: cueId, pending: { cueId, goAt }, timer })
   }
 
@@ -1163,10 +1352,10 @@ export class Hub {
     this.clearAuto()
     this.pendingAuto = { cueId, goAt }
     const delay = Math.max(0, goAt - GO_LEAD_MS - Date.now())
-    this.autoTimer = setTimeout(() => {
+    this.autoTimer = setTimeout(this.later(() => {
       this.autoTimer = null
       this.go(cueId, goAt)
-    }, delay)
+    }), delay)
   }
 
   private actionsFor(outputId: string, cueId: string | null): CueAction[] {
@@ -1195,7 +1384,7 @@ export class Hub {
   }
 
   private armAll(): void {
-    for (const conn of this.conns) this.sendArm(conn)
+    this.eachOutput((conn) => this.sendArm(conn))
   }
 
   private commit(options: { arm?: boolean; history?: boolean } = {}): void {
@@ -1209,11 +1398,10 @@ export class Hub {
   }
 
   private noteProject(): void {
-    const id = this.store.activeId
     const key = JSON.stringify(this.editSnapshot())
-    const existing = this.histories.get(id)
-    if (!existing) {
-      this.histories.set(id, { undo: [], redo: [], mark: key })
+    const existing = this.room.history
+    if (!existing.mark) {
+      existing.mark = key
       return
     }
     if (existing.undo.length === 0 && existing.redo.length === 0) existing.mark = key
@@ -1225,11 +1413,13 @@ export class Hub {
       outputs: structuredClone(this.data.outputs),
       cues: structuredClone(this.data.cues),
       library: structuredClone(this.data.library),
+      oscPanic: structuredClone(this.data.oscPanic ?? []),
+      oscHardStop: structuredClone(this.data.oscHardStop ?? []),
     }
   }
 
   private rememberEdit(): void {
-    const hist = this.histories.get(this.store.activeId)
+    const hist = this.room.history
     if (!hist) return
     const next = this.editSnapshot()
     const key = JSON.stringify(next)
@@ -1243,7 +1433,7 @@ export class Hub {
   }
 
   private undo(): void {
-    const hist = this.histories.get(this.store.activeId)
+    const hist = this.room.history
     const prev = hist?.undo.pop()
     if (!hist || !prev) return
     hist.redo.push(this.editSnapshot())
@@ -1254,7 +1444,7 @@ export class Hub {
   }
 
   private redo(): void {
-    const hist = this.histories.get(this.store.activeId)
+    const hist = this.room.history
     const next = hist?.redo.pop()
     if (!hist || !next) return
     hist.undo.push(this.editSnapshot())
@@ -1270,6 +1460,12 @@ export class Hub {
     this.data.outputs = next.outputs
     this.data.cues = next.cues
     this.data.library = next.library
+    const oscPanic = Array.isArray(next.oscPanic) ? next.oscPanic : []
+    const oscHardStop = Array.isArray(next.oscHardStop) ? next.oscHardStop : []
+    if (oscPanic.length > 0) this.data.oscPanic = oscPanic
+    else delete this.data.oscPanic
+    if (oscHardStop.length > 0) this.data.oscHardStop = oscHardStop
+    else delete this.data.oscHardStop
     if (!this.data.cues.some((cue) => cue.id === this.data.standbyCueId)) {
       this.data.standbyCueId = this.data.cues[0]?.id ?? null
     }
@@ -1299,7 +1495,7 @@ export class Hub {
   }
 
   private sweepMedia(): void {
-    const hist = this.histories.get(this.store.activeId)
+    const hist = this.room.history
     const keep = new Set<string>()
     this.collectSrcs(this.editSnapshot(), keep)
     if (hist) {
@@ -1323,61 +1519,88 @@ export class Hub {
       return output.midiPort && this.midiPorts.includes(output.midiPort) ? 'armed' : 'loading'
     }
     if (actions.length === 0) return 'holding'
-    const conns = this.conns.filter((conn) => conn.role === 'output' && conn.outputId === outputId)
+    const conns = this.conns.filter((conn) => conn.role === 'output' && conn.outputId === outputId && conn.projectId === this.room.id)
     if (conns.length === 0) return 'loading'
     const ready = conns.every((conn) => conn.armReady && conn.armCueId === this.data.standbyCueId)
     return ready ? 'armed' : 'loading'
   }
 
-  openProject(id: string): boolean {
-    if (!this.store.list().some((item) => item.id === id)) return false
-    if (id === this.store.activeId) return true
-    this.stopOutputs()
-    if (!this.store.open(id)) return false
+  openProject(id: string, clientId?: string | null): 'ok' | 'missing' | 'busy' {
+    if (!this.store.has(id)) return 'missing'
+    const controllers = this.conns.filter((conn) => conn.role === 'controller')
+    const targets = this.controllersFor(clientId, controllers)
+    if (controllers.length > 0 && targets.length === 0) return 'busy'
+    for (const conn of targets) conn.projectId = id
+    const alone = controllers.every((conn) => targets.includes(conn))
+    if (alone) this.adoptHouse(id)
+    else this.ensureRoom(id)
     const name = this.store.list().find((item) => item.id === id)?.name ?? id
     showLog.info(`Opened project "${name}"`)
-    this.noteProject()
-    this.pushLooks()
-    return true
+    this.broadcastAll()
+    return 'ok'
   }
 
-  createProject(name?: string): { id: string; name: string } {
+  createProject(name?: string, clientId?: string | null): { id: string; name: string } {
     const info = this.store.create(name)
     showLog.info(`Created project "${info.name}"`)
-    this.openProject(info.id)
+    const opened = this.openProject(info.id, clientId)
+    if (opened !== 'ok') this.broadcastAll()
     return info
   }
 
-  deleteProject(id: string): string | null {
+  deleteProject(id: string, clientId?: string | null): string | null {
     if (this.store.list().length <= 1) return 'Keep at least one project'
+    if (!this.store.has(id)) return 'Project not found'
+    const controllers = this.conns.filter((conn) => conn.role === 'controller')
+    const targets = this.controllersFor(clientId, controllers)
+    if (controllers.length > 1 && targets.length === 0) return 'Open the project from your own client'
+    const viewers = controllers.filter((conn) => conn.projectId === id)
+    if (viewers.some((conn) => !targets.includes(conn))) return 'Another client is using this project'
     const label = this.store.list().find((item) => item.id === id)?.name ?? id
-    const active = this.store.activeId === id
-    if (active) this.stopOutputs()
+    const room = this.rooms.get(id)
+    if (room) this.enter(room, () => this.stopOutputs())
     const result = this.store.remove(id)
     if (!result.ok) return result.error
-    this.histories.delete(id)
+    this.disposeRoom(id)
+    const next = this.store.activeId
+    for (const conn of this.conns) {
+      if (conn.projectId === id) conn.projectId = next
+    }
     showLog.info(`Deleted project "${label}"`)
-    if (result.switched) {
+    const nextRoom = this.ensureRoom(next)
+    this.pin(nextRoom)
+    this.enter(nextRoom, () => {
       this.noteProject()
-      this.pushLooks()
-    } else this.publish()
+      if (result.switched || viewers.length > 0) this.pushLooks()
+      else this.broadcastState()
+    })
+    this.pin(nextRoom)
+    this.broadcastAll()
     return null
   }
 
-  noteUpload(storedName: string, fileName: string, bytes: number): { asset: MediaAsset } | { error: string } {
-    if (this.data.locked) return { error: 'Show is locked' }
-    const asset = this.store.addMedia(storedName, fileName, bytes)
-    if (!asset) return { error: 'Use an image, video, or audio file' }
-    this.publish()
-    return { asset }
+  noteUpload(storedName: string, fileName: string, bytes: number, clientId?: string | null): { asset: MediaAsset } | { error: string } {
+    const projectId = this.resolveProject(clientId)
+    if (!projectId) return { error: 'Open your project on this client first' }
+    return this.enter(this.ensureRoom(projectId), () => {
+      if (this.data.locked) return { error: 'Show is locked' }
+      const asset = this.store.addMedia(storedName, fileName, bytes)
+      if (!asset) return { error: 'Use an image, video, or audio file' }
+      this.publish()
+      return { asset }
+    })
   }
 
-  removeMedia(id: string): string | null {
-    if (this.data.locked) return 'Show is locked'
-    const error = this.store.removeMedia(id)
-    if (error) return error
-    this.publish()
-    return null
+  removeMedia(id: string, clientId?: string | null): string | null {
+    const projectId = this.resolveProject(clientId)
+    if (!projectId) return 'Open your project on this client first'
+    return this.enter(this.ensureRoom(projectId), () => {
+      if (this.data.locked) return 'Show is locked'
+      const error = this.store.removeMedia(id)
+      if (error) return error
+      this.publish()
+      return null
+    })
   }
 
   prepareImport(): { id: string; mediaDir: string } {
@@ -1388,9 +1611,10 @@ export class Hub {
     this.store.abortImport(id)
   }
 
-  finishImport(id: string, raw: unknown): { id: string; name: string } {
+  finishImport(id: string, raw: unknown, clientId?: string | null): { id: string; name: string } {
     const info = this.store.commitImport(id, raw)
-    this.openProject(info.id)
+    const opened = this.openProject(info.id, clientId)
+    if (opened !== 'ok') this.broadcastAll()
     return info
   }
 
@@ -1398,8 +1622,135 @@ export class Hub {
     return this.store.exportBundle(id)
   }
 
-  mediaDir(): string {
-    return this.store.mediaDir()
+  mediaDirFor(clientId?: string | null): string | null {
+    const projectId = this.resolveProject(clientId)
+    if (!projectId) return null
+    return this.store.mediaDirOf(projectId)
+  }
+
+  mediaDirOf(id: string): string | null {
+    return this.store.mediaDirOf(id)
+  }
+
+  houseMediaDir(): string {
+    return this.store.houseMediaDir()
+  }
+
+  private resolveProject(clientId?: string | null): string | null {
+    const controllers = this.conns.filter((conn) => conn.role === 'controller')
+    const targets = this.controllersFor(clientId, controllers)
+    if (clientId && controllers.length > 1 && targets.length === 0) return null
+    const picked = targets.find((conn) => conn.projectId)?.projectId
+    if (picked && this.store.has(picked)) return picked
+    if (controllers.length > 1) return null
+    return this.store.activeId
+  }
+
+  /** Which controllers a project change is allowed to move. */
+  private controllersFor(clientId: string | null | undefined, controllers: Conn[]): Conn[] {
+    if (clientId) {
+      const matched = controllers.filter((conn) => conn.clientId === clientId)
+      if (matched.length > 0) return matched
+    }
+    if (controllers.length <= 1) return controllers
+    return []
+  }
+
+  /** The only operator changed project, so the shared screens follow them. */
+  private adoptHouse(id: string): void {
+    const previous = this.store.activeId
+    if (previous !== id) {
+      const old = this.rooms.get(previous)
+      if (old) this.enter(old, () => this.stopOutputs())
+    }
+    for (const conn of this.conns) {
+      if (conn.role === 'output' || conn.role === 'controller') conn.projectId = id
+    }
+    const room = this.ensureRoom(id)
+    this.enter(room, () => {
+      if (previous !== id) this.store.open(id)
+      this.noteProject()
+      if (previous !== id) this.pushLooks()
+    })
+    this.pin(room)
+  }
+
+  private blankRoom(id: string): Room {
+    return {
+      id,
+      revision: 1,
+      autoTimer: null,
+      fadeTimer: null,
+      fadingUntil: null,
+      pendingAuto: null,
+      groupRuns: new Map(),
+      deviceJobs: [],
+      sent: new Map(),
+      oscCueId: null,
+      soloPlay: new Set(),
+      history: { undo: [], redo: [], mark: '' },
+    }
+  }
+
+  private ensureRoom(id: string): Room {
+    const existing = this.rooms.get(id)
+    if (existing) return existing
+    const room = this.blankRoom(id)
+    this.rooms.set(id, room)
+    this.enter(room, () => {
+      room.history.mark = JSON.stringify(this.editSnapshot())
+    })
+    return room
+  }
+
+  private disposeRoom(id: string): void {
+    const room = this.rooms.get(id)
+    if (!room) return
+    this.enter(room, () => {
+      this.clearAuto()
+      this.clearGroupRuns()
+      this.clearFade()
+      this.clearDeviceTimers()
+    })
+    this.rooms.delete(id)
+    if (this.room?.id === id) {
+      const fallback = this.store.has(this.store.activeId) ? this.ensureRoom(this.store.activeId) : [...this.rooms.values()][0]
+      if (fallback) this.pin(fallback)
+    }
+  }
+
+  private enter<T>(room: Room, fn: () => T): T {
+    const prev = this.room
+    this.room = room
+    this.store.bind(room.id)
+    try {
+      return fn()
+    } finally {
+      if (prev && this.rooms.has(prev.id)) {
+        this.room = prev
+        this.store.bind(prev.id)
+      }
+    }
+  }
+
+  private pin(room: Room): void {
+    this.room = room
+    this.store.bind(room.id)
+  }
+
+  /** Run a timer in the project that scheduled it. */
+  private later(fn: () => void): () => void {
+    const room = this.room
+    return () => {
+      if (!this.rooms.has(room.id)) return
+      this.enter(room, fn)
+    }
+  }
+
+  private eachOutput(fn: (conn: Conn) => void): void {
+    for (const conn of this.conns) {
+      if (conn.role === 'output' && conn.projectId === this.room.id) fn(conn)
+    }
   }
 
   private stopOutputs(): void {
@@ -1416,9 +1767,10 @@ export class Hub {
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
     for (const conn of this.conns) {
+      if (conn.role !== 'output' || conn.projectId !== this.room.id) continue
       conn.armCueId = null
       conn.armReady = false
-      if (conn.role === 'output') this.send(conn, { type: 'panic' })
+      this.send(conn, { type: 'panic' })
     }
   }
 
@@ -1427,7 +1779,7 @@ export class Hub {
     this.revision += 1
     this.broadcastState()
     for (const conn of this.conns) {
-      if (conn.role !== 'output' || !conn.outputId) continue
+      if (conn.role !== 'output' || conn.projectId !== this.room.id || !conn.outputId) continue
       if (this.data.outputs.some((output) => output.id === conn.outputId)) {
         this.send(conn, { type: 'sync', look: this.data.looks[conn.outputId] ?? null })
       }
@@ -1451,6 +1803,8 @@ export class Hub {
         outputs: this.data.outputs,
         cues: this.data.cues,
         library: this.data.library,
+        ...(this.data.oscPanic?.length ? { oscPanic: this.data.oscPanic } : {}),
+        ...(this.data.oscHardStop?.length ? { oscHardStop: this.data.oscHardStop } : {}),
       },
       live: {
         revision: this.revision,
@@ -1463,11 +1817,11 @@ export class Hub {
         })),
         looks,
         controllers: this.conns
-          .filter((conn) => conn.role === 'controller')
+          .filter((conn) => conn.role === 'controller' && conn.projectId === this.room.id)
           .map((conn) => ({ id: conn.id, name: conn.name })),
         outputs: this.data.outputs.map((output) => ({
           outputId: output.id,
-          clients: this.conns.filter((conn) => conn.role === 'output' && conn.outputId === output.id).length,
+          clients: this.conns.filter((conn) => conn.role === 'output' && conn.projectId === this.room.id && conn.outputId === output.id).length,
           arm: this.armState(output.id),
         })),
         sent: Object.fromEntries(this.data.outputs.map((output) => [output.id, this.sent.get(output.id) ?? null])),
@@ -1476,9 +1830,10 @@ export class Hub {
         oscCueId: this.data.cues.some((cue) => cue.id === this.oscCueId) ? this.oscCueId : null,
         fadingUntil: this.fadingUntil,
         projects: this.store.list(),
-        activeProjectId: this.store.activeId,
-        canUndo: (this.histories.get(this.store.activeId)?.undo.length ?? 0) > 0,
-        canRedo: (this.histories.get(this.store.activeId)?.redo.length ?? 0) > 0,
+        activeProjectId: this.room.id,
+        houseProjectId: this.store.activeId,
+        canUndo: this.room.history.undo.length > 0,
+        canRedo: this.room.history.redo.length > 0,
       },
     }
   }
@@ -1486,12 +1841,18 @@ export class Hub {
   private broadcastState(): void {
     const { show, live } = this.snapshot()
     const msg: ServerMessage = { type: 'state', show, live, serverNow: Date.now() }
-    for (const conn of this.conns) this.send(conn, msg)
+    for (const conn of this.conns) {
+      if (conn.projectId === this.room.id) this.send(conn, msg)
+    }
+  }
+
+  private broadcastAll(): void {
+    for (const room of [...this.rooms.values()]) this.enter(room, () => this.broadcastState())
   }
 
   private sendOutput(outputId: string, msg: ServerMessage): void {
     for (const conn of this.conns) {
-      if (conn.role === 'output' && conn.outputId === outputId) this.send(conn, msg)
+      if (conn.role === 'output' && conn.projectId === this.room.id && conn.outputId === outputId) this.send(conn, msg)
     }
   }
 
@@ -1501,8 +1862,50 @@ export class Hub {
 
   private send(conn: Conn, msg: ServerMessage): void {
     if (conn.ws.readyState !== 1) return
-    conn.ws.send(JSON.stringify(msg))
+    const projectId = conn.projectId
+    const out = projectId ? scopeServerMessage(projectId, msg) : msg
+    conn.ws.send(JSON.stringify(out))
   }
+}
+
+function canonicalMediaSrc(src: string): string {
+  if (!src.startsWith('/media/')) return src
+  const base = src.split('?')[0].split('/').filter(Boolean).pop()
+  return base ? `/media/${base}` : src
+}
+
+function scopeSrc(projectId: string, src: string | undefined): string | undefined {
+  if (!src?.startsWith('/media/')) return src
+  const base = src.split('?')[0].split('/').filter(Boolean).pop()
+  if (!base) return src
+  return `/media/${projectId}/${base}`
+}
+
+function scopeAction(projectId: string, action: CueAction): void {
+  if (action.src) action.src = scopeSrc(projectId, action.src) ?? action.src
+}
+
+function scopeLook(projectId: string, look: OutputLook | null): void {
+  if (!look) return
+  if (look.visual) scopeAction(projectId, look.visual)
+  if (look.audio) scopeAction(projectId, look.audio)
+}
+
+function scopeShow(projectId: string, show: ShowFile): void {
+  for (const asset of show.library ?? []) asset.src = scopeSrc(projectId, asset.src) ?? asset.src
+  for (const cue of show.cues) for (const action of cue.actions) scopeAction(projectId, action)
+}
+
+function scopeServerMessage(projectId: string, msg: ServerMessage): ServerMessage {
+  if (msg.type !== 'state' && msg.type !== 'arm' && msg.type !== 'fire' && msg.type !== 'sync') return msg
+  const copy = structuredClone(msg)
+  if (copy.type === 'state') {
+    scopeShow(projectId, copy.show)
+    for (const look of Object.values(copy.live.looks)) scopeLook(projectId, look)
+  } else if (copy.type === 'arm' || copy.type === 'fire') {
+    for (const action of copy.actions) scopeAction(projectId, action)
+  } else if (copy.type === 'sync') scopeLook(projectId, copy.look)
+  return copy
 }
 
 const CUE_PATH = /^\/synclab\/cue\/([^/]+)(?:\/go)?$/

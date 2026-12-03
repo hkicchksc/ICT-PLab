@@ -44,6 +44,10 @@ export function normalizeCueList(cues: Cue[]): Cue[] {
     if (cue.loopToCueId && !ids.has(cue.loopToCueId)) delete cue.loopToCueId
     if (cue.followActionId && !cue.actions.some((action) => action.id === cue.followActionId)) delete cue.followActionId
     if (cue.role !== 'group') delete cue.collapsed
+    for (const action of cue.actions) {
+      if (action.kind !== 'playCue' && action.kind !== 'stopCue') continue
+      if (!action.targetCueId || !ids.has(action.targetCueId) || action.targetCueId === cue.id) delete action.targetCueId
+    }
   }
   return out
 }
@@ -359,7 +363,12 @@ export function placeCueIds(cues: Cue[], ids: string[], targetId: string, placem
 export function remapCues(cues: Cue[], newId: () => string): Cue[] {
   const idMap = new Map(cues.map((cue) => [cue.id, newId()]))
   return cues.map((cue) => {
-    const actions = cue.actions.map((action) => ({ ...copyAction(action), id: newId() }))
+    const actions = cue.actions.map((action) => {
+      const copy = { ...copyAction(action), id: newId() }
+      const mapped = copy.targetCueId ? idMap.get(copy.targetCueId) : undefined
+      if (mapped) copy.targetCueId = mapped
+      return copy
+    })
     const actionMap = new Map(cue.actions.map((action, index) => [action.id, actions[index].id]))
     const next: Cue = { ...cue, id: idMap.get(cue.id) ?? newId(), actions }
     if (cue.parentId && idMap.has(cue.parentId)) next.parentId = idMap.get(cue.parentId)

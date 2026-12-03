@@ -22,6 +22,8 @@ Each cue has a name and one or more actions. An action targets one output and is
 - web page URL
 - blackout (clear that output)
 
+A cue can also play or stop another cue. Play starts that cue at the same moment. Stop cuts it before this cue's own actions. Standby stays put, and the other cue's After this cue does not run.
+
 One GO applies every action in the cue at the same instant. An output the cue does not mention keeps what it is already showing.
 
 When standby changes, each involved output **arms**: it fetches and decodes the file, or loads the page, before GO. The controller shows which outputs are still loading or offline. GO is still allowed if a machine is late; that machine starts as soon as it can.
@@ -97,7 +99,7 @@ The controller and the output pages are then both served on port **8788**.
 2. Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen.
 3. Add cues. In the inspector, add an action, pick the output and the kind, then upload a file or paste a web URL. Image, video, and audio uploads are limited to 1 GB. Accepted extensions: png, jpg, jpeg, gif, webp, svg, bmp, mp4, webm, mov, m4v, mp3, wav, ogg, m4a, aac, flac.
 4. Select the standby cue. **GO** or **Space** fires it. Arrow keys move the selection, **S** sets standby, **P** plays the selected cue without advancing standby. Open **Settings** to change those shortcuts or to show and hide panels. The first of two simultaneous GO presses wins; the other is ignored. **Undo** and **Redo** (Ctrl+Z and Ctrl+Y) step through cue, output, and library edits. GO, standby, panic, and the lock are left as they are. A file removed from the library can come back until a later edit drops that step.
-5. **Panic** blacks out every output and stops audio without moving standby. Open **/logs** (or **Logs** in the top bar) for a live view of show-server activity.
+5. **Panic** blacks out every output and stops audio without moving standby. In **Outputs**, under **OSC Panic & Hard stop**, you can list address patterns that Panic and Hard stop (Esc cut / fade done) send to every OSC output. Leave a list empty to skip OSC for that action. Open **/logs** (or **Logs** in the top bar) for a live view of show-server activity.
 
 ## Layout
 

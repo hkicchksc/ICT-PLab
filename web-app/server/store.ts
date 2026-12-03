@@ -16,10 +16,12 @@ import {
   mediaKindsFor,
   outputKindOf,
   sanitizeOscArgs,
+  sanitizeOscMessages,
   type Cue,
   type CueAction,
   type LibraryKind,
   type MediaAsset,
+  type OscMessage,
   type OutputDef,
   type OutputLook,
   type ShowFile,
@@ -106,10 +108,20 @@ function readOutput(value: unknown): OutputDef | null {
 }
 
 function readAction(value: unknown, outputs: OutputDef[]): CueAction | null {
-  if (!isRecord(value) || typeof value.id !== 'string' || typeof value.outputId !== 'string') return null
+  if (!isRecord(value) || typeof value.id !== 'string' || !isMediaKind(value.kind)) return null
+  const id = value.id.trim()
+  if (!id) return null
+  if (value.kind === 'playCue' || value.kind === 'stopCue') {
+    const action: CueAction = { id, outputId: '', kind: value.kind }
+    if (typeof value.targetCueId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.targetCueId.trim())) {
+      action.targetCueId = value.targetCueId.trim()
+    }
+    return action
+  }
+  if (typeof value.outputId !== 'string') return null
   const output = outputs.find((item) => item.id === value.outputId)
-  if (!output || !isMediaKind(value.kind) || !mediaKindsFor(outputKindOf(output)).includes(value.kind)) return null
-  const action: CueAction = { id: value.id.trim(), outputId: output.id, kind: value.kind }
+  if (!output || !mediaKindsFor(outputKindOf(output)).includes(value.kind)) return null
+  const action: CueAction = { id, outputId: output.id, kind: value.kind }
   if (value.kind === 'image' || value.kind === 'video' || value.kind === 'audio' || value.kind === 'webpage') {
     if (typeof value.src === 'string' && value.src) action.src = value.src.slice(0, 2000)
     if (typeof value.fileName === 'string' && value.fileName) action.fileName = clipText(value.fileName, 180)
@@ -241,7 +253,23 @@ export function sanitizeShow(value: unknown): Persisted {
       if (parsed) looks[outputId] = parsed
     }
   }
-  return { name, locked: value.locked === true, outputs, cues, standbyCueId, looks, library: readLibrary(value.library) }
+  const oscPanic = readOscMessages(value.oscPanic)
+  const oscHardStop = readOscMessages(value.oscHardStop)
+  return {
+    name,
+    locked: value.locked === true,
+    outputs,
+    cues,
+    standbyCueId,
+    looks,
+    library: readLibrary(value.library),
+    ...(oscPanic.length > 0 ? { oscPanic } : {}),
+    ...(oscHardStop.length > 0 ? { oscHardStop } : {}),
+  }
+}
+
+function readOscMessages(value: unknown): OscMessage[] {
+  return sanitizeOscMessages(value)
 }
 
 export class ShowStore {

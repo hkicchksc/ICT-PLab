@@ -22,7 +22,7 @@ function readoutLine(readout: Readout): { text: string; warn: boolean } {
 
 type StageMode = 'pending' | 'screen' | 'device' | 'missing'
 
-export function OutputApp({ outputId }: { outputId: string }) {
+export function OutputApp({ outputId, projectId }: { outputId: string; projectId?: string | null }) {
   const rootRef = useRef<HTMLDivElement>(null)
   const playerRef = useRef<OutputPlayer | null>(null)
   const [unlocked, setUnlocked] = useState(false)
@@ -92,7 +92,12 @@ export function OutputApp({ outputId }: { outputId: string }) {
     }
 
     sock = openShowSocket({
-      hello: () => ({ type: 'hello', role: 'output', outputId }),
+      hello: () => ({
+        type: 'hello',
+        role: 'output',
+        outputId,
+        projectId: projectId && /^[A-Za-z0-9_-]{1,80}$/.test(projectId) ? projectId : undefined,
+      }),
       onStatus: (next) => {
         setStatus(next)
         if (next === 'open') {
@@ -147,7 +152,7 @@ export function OutputApp({ outputId }: { outputId: string }) {
       player?.destroy()
       playerRef.current = null
     }
-  }, [outputId])
+  }, [outputId, projectId])
 
   useLayoutEffect(() => {
     document.title = known ? `${outputName} · SyncLab` : 'SyncLab output'
@@ -210,7 +215,7 @@ export function OutputApp({ outputId }: { outputId: string }) {
           <h1>This output is not in the show</h1>
           <div className="picker-links">
             {choices.map((output) => (
-              <a key={output.id} href={`/out/${encodeURIComponent(output.id)}`}>
+              <a key={output.id} href={`/out/${encodeURIComponent(output.id)}${projectId ? `?project=${encodeURIComponent(projectId)}` : ''}`}>
                 {output.name}
               </a>
             ))}

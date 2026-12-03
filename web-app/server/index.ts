@@ -50,6 +50,12 @@ export function lanHosts(): string[] {
   return [...preferred, ...other]
 }
 
+function clientIdOf(req: express.Request): string | null {
+  const raw = req.get('x-synclab-client')
+  if (!raw || !/^[A-Za-z0-9_-]{1,80}$/.test(raw.trim())) return null
+  return raw.trim()
+}
+
 export async function startServer(options: { port: number; host: string; dataDir: string; oscListen?: number }): Promise<RunningServer> {
   const dataDir = options.dataDir
   const projects = new ProjectLibrary(dataDir)
@@ -58,7 +64,14 @@ export async function startServer(options: { port: number; host: string; dataDir
 
   const upload = multer({
     storage: multer.diskStorage({
-      destination: (_req, _file, cb) => cb(null, hub.mediaDir()),
+      destination: (req, _file, cb) => {
+        const dir = hub.mediaDirFor(clientIdOf(req))
+        if (!dir) {
+          cb(new Error('Open your project on this client first'), '')
+          return
+        }
+        cb(null, dir)
+      },
       filename: (_req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase().slice(0, 8)
         cb(null, `${randomUUID()}${ext}`)
@@ -128,7 +141,7 @@ export async function startServer(options: { port: number; host: string; dataDir
 
   app.post('/api/projects', (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name : undefined
-    const info = hub.createProject(name)
+    const info = hub.createProject(name, clientIdOf(req))
     res.json(info)
   })
 
@@ -143,8 +156,13 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.post('/api/projects/:id/open', (req, res) => {
-    if (!hub.openProject(req.params.id)) {
+    const result = hub.openProject(req.params.id, clientIdOf(req))
+    if (result === 'missing') {
       res.status(404).json({ error: 'Project not found' })
+      return
+    }
+    if (result === 'busy') {
+      res.status(409).json({ error: 'That would change another client\'s project' })
       return
     }
     res.json({ id: req.params.id })
@@ -167,7 +185,7 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.delete('/api/projects/:id', (req, res) => {
-    const error = hub.deleteProject(req.params.id)
+    const error = hub.deleteProject(req.params.id, clientIdOf(req))
     if (error) {
       res.status(400).json({ error })
       return
@@ -187,7 +205,7 @@ export async function startServer(options: { port: number; host: string; dataDir
         return
       }
       const fileName = path.basename(file.originalname).slice(0, 180) || 'file'
-      const noted = hub.noteUpload(file.filename, fileName, file.size)
+      const noted = hub.noteUpload(file.filename, fileName, file.size, clientIdOf(req))
       if ('error' in noted) {
         fs.rmSync(file.path, { force: true })
         res.status(400).json({ error: noted.error })
@@ -198,7 +216,7 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.delete('/api/media/:id', (req, res) => {
-    const error = hub.removeMedia(req.params.id)
+    const error = hub.removeMedia(req.params.id, clientIdOf(req))
     if (error) {
       res.status(400).json({ error })
       return
@@ -206,10 +224,22 @@ export async function startServer(options: { port: number; host: string; dataDir
     res.json({ ok: true })
   })
 
+  app.get('/media/:projectId/:file', (req, res, next) => {
+    const dir = hub.mediaDirOf(req.params.projectId)
+    const name = path.basename(req.params.file)
+    if (!dir || name !== req.params.file || !MEDIA_EXT.has(path.extname(name).toLowerCase())) {
+      next()
+      return
+    }
+    res.sendFile(path.join(dir, name), (err) => {
+      if (err) next()
+    })
+  })
+
   let mediaRoot = ''
   let mediaStatic: express.RequestHandler = (_req, _res, next) => next()
   app.use('/media', (req, res, next) => {
-    const root = hub.mediaDir()
+    const root = hub.houseMediaDir()
     if (root !== mediaRoot) {
       mediaRoot = root
       mediaStatic = express.static(root, { maxAge: 0, etag: true })
@@ -284,7 +314,7 @@ async function importUpload(hub: Hub, req: express.Request, res: express.Respons
   const prepared = hub.prepareImport()
   try {
     const raw = await readImport(file.path, file.originalname, prepared.mediaDir)
-    const info = hub.finishImport(prepared.id, raw)
+    const info = hub.finishImport(prepared.id, raw, clientIdOf(req))
     res.json(info)
   } catch (err) {
     hub.abortImport(prepared.id)

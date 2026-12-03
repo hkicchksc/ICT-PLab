@@ -144,7 +144,7 @@ export function SettingsDialog({
           <section className="settings-section">
             <h3>Projects &amp; clients</h3>
             <p className="hint">
-              Use <strong>Projects</strong> in the top bar for a different show per client. Opening a project stops the outputs, then they catch up to that show.
+              Use <strong>Projects</strong> in the top bar to work in another show. That switch stays on this client. Other clients keep the project they already have open.
             </p>
             <p className="hint">
               Live server log: <a href="/logs" target="_blank" rel="noreferrer">/logs</a>

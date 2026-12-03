@@ -92,20 +92,38 @@ export function unwrapProject(value: unknown): unknown {
 
 export class ProjectLibrary {
   private catalog: Catalog = { activeId: '', projects: [] }
-  private active!: ShowStore
+  private readonly loaded = new Map<string, ShowStore>()
+  /** Project whose files `data`, `save`, and `mediaDir` currently use. */
+  private focusId = ''
 
   constructor(private readonly dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true })
     this.catalog = this.boot()
-    this.active = this.load(this.catalog.activeId)
+    this.focusId = this.catalog.activeId
+    this.ensure(this.catalog.activeId)
   }
 
   get activeId(): string {
     return this.catalog.activeId
   }
 
+  has(id: string): boolean {
+    return this.catalog.projects.some((item) => item.id === id)
+  }
+
+  /** Use one project's files without changing the project new clients join. */
+  bind(id: string): void {
+    if (!this.has(id)) return
+    this.focusId = id
+    this.ensure(id)
+  }
+
   get data(): Persisted {
-    return this.active.data
+    return this.ensure(this.focusedId()).data
+  }
+
+  dataFor(id: string): Persisted | null {
+    return this.loaded.get(id)?.data ?? null
   }
 
   list(): ProjectInfo[] {
@@ -113,21 +131,39 @@ export class ProjectLibrary {
   }
 
   mediaDir(): string {
+    return path.join(this.projectDir(this.focusedId()), 'media')
+  }
+
+  mediaDirOf(id: string): string | null {
+    if (!this.has(id)) return null
+    return path.join(this.projectDir(id), 'media')
+  }
+
+  /** Media for the project a newly connected client joins. */
+  houseMediaDir(): string {
     return path.join(this.projectDir(this.catalog.activeId), 'media')
   }
 
   save(): void {
-    this.active.save()
-    this.rememberName(this.catalog.activeId, this.active.data.name)
+    const id = this.focusedId()
+    const store = this.ensure(id)
+    store.save()
+    this.rememberName(id, store.data.name)
   }
 
   open(id: string): boolean {
-    if (!this.catalog.projects.some((item) => item.id === id)) return false
-    if (id === this.catalog.activeId) return true
-    this.save()
-    this.catalog.activeId = id
-    this.writeCatalog()
-    this.active = this.load(id)
+    if (!this.has(id)) return false
+    if (id !== this.catalog.activeId) {
+      const previous = this.loaded.get(this.catalog.activeId)
+      if (previous) {
+        previous.save()
+        this.rememberName(this.catalog.activeId, previous.data.name)
+      }
+      this.catalog.activeId = id
+      this.writeCatalog()
+    }
+    this.focusId = id
+    this.ensure(id)
     return true
   }
 
@@ -151,13 +187,15 @@ export class ProjectLibrary {
     const wasActive = id === this.catalog.activeId
     fs.rmSync(this.projectDir(id), { recursive: true, force: true })
     this.catalog.projects.splice(index, 1)
+    this.loaded.delete(id)
+    if (this.focusId === id) this.focusId = ''
     if (!wasActive) {
       this.writeCatalog()
       return { ok: true, switched: false }
     }
     this.catalog.activeId = this.catalog.projects[0].id
     this.writeCatalog()
-    this.active = this.load(this.catalog.activeId)
+    this.ensure(this.catalog.activeId)
     return { ok: true, switched: true }
   }
 
@@ -235,7 +273,11 @@ export class ProjectLibrary {
   exportBundle(id: string): { downloadName: string; entries: ZipSource[] } | null {
     const entry = this.catalog.projects.find((item) => item.id === id)
     if (!entry) return null
-    if (id === this.catalog.activeId) this.save()
+    const loaded = this.loaded.get(id)
+    if (loaded) {
+      loaded.save()
+      this.rememberName(id, loaded.data.name)
+    }
     const showPath = path.join(this.projectDir(id), 'show.json')
     const show = JSON.parse(fs.readFileSync(showPath, 'utf8')) as unknown
     const json = Buffer.from(JSON.stringify({ format: 'synclab-project', version: 1, show }, null, 2))
@@ -364,8 +406,21 @@ export class ProjectLibrary {
     fs.renameSync(tmp, file)
   }
 
+  private focusedId(): string {
+    if (this.focusId && this.has(this.focusId)) return this.focusId
+    return this.catalog.activeId
+  }
+
+  private ensure(id: string): ShowStore {
+    const found = this.loaded.get(id)
+    if (found) return found
+    const store = this.load(id)
+    this.loaded.set(id, store)
+    return store
+  }
+
   private trashDir(): string {
-    return path.join(this.projectDir(this.catalog.activeId), 'trash')
+    return path.join(this.projectDir(this.focusedId()), 'trash')
   }
 
   private mediaFile(src: string, root: string): string | null {

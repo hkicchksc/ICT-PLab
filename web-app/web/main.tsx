@@ -10,6 +10,7 @@ if (!root) throw new Error('Missing root')
 const path = window.location.pathname.replace(/\/+$/, '') || '/'
 const outputMatch = path.match(/^\/out\/([^/]+)$/)
 const outputId = outputMatch ? decodeURIComponent(outputMatch[1]) : null
-const page = outputId ? <OutputApp outputId={outputId} /> : path === '/logs' ? <LogsApp /> : <ControllerApp />
+const outputProject = new URLSearchParams(window.location.search).get('project')
+const page = outputId ? <OutputApp outputId={outputId} projectId={outputProject} /> : path === '/logs' ? <LogsApp /> : <ControllerApp />
 
 createRoot(root).render(page)

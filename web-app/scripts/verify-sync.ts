@@ -7,10 +7,12 @@ import path from 'node:path'
 import { WebSocket } from 'ws'
 import { cueByOscToken, deleteCueIds, groupCueIds, moveCueIds, pasteCueList, placeCueIds, ungroupCueIds } from '../shared/cue-list'
 import {
+  actionSummary,
   cueWarnings,
   layerFadeMs,
   midiBytes,
   midiPanicBytes,
+  parseClientMessage,
   parseServerMessage,
   reduceLook,
   type ClientMessage,
@@ -19,6 +21,7 @@ import {
   type ServerMessage,
 } from '../shared/protocol'
 import { startServer, type RunningServer } from '../server/index'
+import { sanitizeShow } from '../server/store'
 import { decodeOsc, encodeOsc } from '../server/osc'
 import { ProjectLibrary } from '../server/projects'
 import { extractProjectZip, writeZip } from '../server/zip'
@@ -55,6 +58,19 @@ function checkLookFolding(): void {
   const titled = reduceLook(null, 'c8', 80, [{ id: 't', outputId: 'stage-left', kind: 'title', titleText: 'Hello' }])
   assert.equal(titled?.visual?.titleText, 'Hello')
   assert.equal(titled?.audio, null)
+  const keptControl = reduceLook(titled, 'c9', 90, [
+    { id: 'play', outputId: '', kind: 'playCue', targetCueId: 'other' },
+    { id: 'stop', outputId: '', kind: 'stopCue', targetCueId: 'other' },
+  ])
+  assert.equal(keptControl?.visual?.titleText, 'Hello', 'play and stop leave the picture alone')
+  assert.equal(actionSummary({ id: 'play', outputId: '', kind: 'playCue' }), 'Play cue')
+  assert.deepEqual(parseClientMessage({ type: 'addAction', cueId: 'cue-next', kind: 'stopCue' }), {
+    type: 'addAction',
+    cueId: 'cue-next',
+    outputId: '',
+    kind: 'stopCue',
+  })
+  assert.equal(parseClientMessage({ type: 'addAction', cueId: 'cue-next', kind: 'image' }), null)
 
   const bed: CueAction = { id: 'bed', outputId: 'stage-left', kind: 'audio', src: '/media/a.wav', fadeOutMs: 400 }
   const over: CueAction = { id: 'over', outputId: 'stage-left', kind: 'audio', src: '/media/b.wav', fadeInMs: 800, fadeOthers: true }
@@ -113,6 +129,37 @@ function checkCueList(): void {
   assert.equal(cueByOscToken(grouped ?? [], '1.1')?.id, 'a')
   assert.equal(cueByOscToken(grouped ?? [], '2')?.id, 'b')
   assert.equal(cueByOscToken(grouped ?? [], 'one')?.id, 'a')
+  let n = 0
+  const src: Cue = { id: 'src', name: 'Src', continue: 'manual', actions: [{ id: 'sa', outputId: '', kind: 'playCue', targetCueId: 'dst' }] }
+  const dst: Cue = { id: 'dst', name: 'Dst', continue: 'manual', actions: [{ id: 'da', outputId: '', kind: 'stopCue', targetCueId: 'src' }] }
+  const pastedPair = pasteCueList([], null, [src, dst], () => `copy${n++}`)
+  const copySrc = pastedPair.cues.find((cue) => cue.name === 'Src')
+  const copyDst = pastedPair.cues.find((cue) => cue.name === 'Dst')
+  assert.equal(copySrc?.actions[0]?.targetCueId, copyDst?.id)
+  assert.equal(copyDst?.actions[0]?.targetCueId, copySrc?.id)
+  const dropped = deleteCueIds(pastedPair.cues, [copyDst?.id ?? ''])
+  assert.equal(dropped.find((cue) => cue.name === 'Src')?.actions[0]?.targetCueId, undefined)
+  const outside = pasteCueList([plain('keep', 'Keep')], 'keep', [src], () => 'only')
+  assert.equal(outside.cues.find((cue) => cue.name === 'Src')?.actions[0]?.targetCueId, undefined)
+  const round = sanitizeShow({
+    name: 'T',
+    outputs: [{ id: 'stage-left', name: 'Stage Left', kind: 'screen' }],
+    cues: [
+      {
+        id: 'a',
+        name: 'A',
+        continue: 'manual',
+        actions: [
+          { id: 'p', outputId: '', kind: 'playCue', targetCueId: 'b' },
+          { id: 's', outputId: '', kind: 'stopCue', targetCueId: 'gone' },
+        ],
+      },
+      { id: 'b', name: 'B', continue: 'manual', actions: [] },
+    ],
+    library: [],
+  })
+  assert.equal(round.cues.find((cue) => cue.id === 'a')?.actions.find((action) => action.kind === 'playCue')?.targetCueId, 'b')
+  assert.equal(round.cues.find((cue) => cue.id === 'a')?.actions.find((action) => action.kind === 'stopCue')?.targetCueId, undefined)
   console.log('cue list edit helpers ok')
 }
 
@@ -351,7 +398,7 @@ async function main(): Promise<void> {
     peers.push(ctl, left, mirror, right, audio)
     for (const peer of peers) await peer.open()
 
-    ctl.send({ type: 'hello', role: 'controller', name: 'Ada' })
+    ctl.send({ type: 'hello', role: 'controller', name: 'Ada', clientId: 'ada-client' })
     left.send({ type: 'hello', role: 'output', outputId: 'stage-left' })
     mirror.send({ type: 'hello', role: 'output', outputId: 'stage-left' })
     right.send({ type: 'hello', role: 'output', outputId: 'stage-right' })
@@ -388,7 +435,7 @@ async function main(): Promise<void> {
     assert.ok(lead >= 140 && lead < 2000, `goAt lead ${lead}`)
     console.log(`double GO deduped, shared goAt lead ${lead} ms`)
 
-    await left.until('bars armed message', () => left.messages.some((msg) => msg.type === 'arm' && msg.actions.some((action) => action.src === '/media/bars.svg')))
+    await left.until('bars armed message', () => left.messages.some((msg) => msg.type === 'arm' && msg.actions.some((action) => action.src?.endsWith('/bars.svg'))))
     replyReady(left, 'stage-left')
     replyReady(mirror, 'stage-left')
     replyReady(right, 'stage-right')
@@ -419,7 +466,7 @@ async function main(): Promise<void> {
     await rejoined.open()
     rejoined.send({ type: 'hello', role: 'output', outputId: 'stage-left' })
     await rejoined.until('catch-up', () =>
-      rejoined.messages.some((msg) => msg.type === 'sync' && msg.look?.visual?.src === '/media/bars.svg'),
+      rejoined.messages.some((msg) => msg.type === 'sync' && msg.look?.visual?.src?.endsWith('/bars.svg')),
     )
     console.log('reconnect catch-up ok')
 
@@ -453,7 +500,11 @@ async function main(): Promise<void> {
     )
     const form = new FormData()
     form.append('file', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'dot.png')
-    const uploaded = await fetch(`http://127.0.0.1:${server.port}/api/media`, { method: 'POST', body: form })
+    const uploaded = await fetch(`http://127.0.0.1:${server.port}/api/media`, {
+      method: 'POST',
+      headers: { 'x-synclab-client': 'ada-client' },
+      body: form,
+    })
     const payload = (await uploaded.json()) as { url: string; fileName: string }
     assert.equal(uploaded.status, 200)
     assert.equal(payload.fileName, 'dot.png')
@@ -472,7 +523,7 @@ async function main(): Promise<void> {
     ctl.send({ type: 'updateAction', cueId: 'cue-next', actionId, patch: { src: 'javascript:alert(1)' } })
     await ctl.until('rejected script url', () => ctl.messages.some((msg) => msg.type === 'rejected'))
     ctl.send({ type: 'updateAction', cueId: 'cue-next', actionId, patch: { src: payload.url, fileName: payload.fileName } })
-    await left.until('upload armed', () => left.messages.some((msg) => msg.type === 'arm' && msg.actions.some((action) => action.src === payload.url)))
+    await left.until('upload armed', () => left.messages.some((msg) => msg.type === 'arm' && msg.actions.some((action) => action.src?.endsWith(`/${payload.url.split('/').pop()}`))))
     for (const peer of [left, right]) peer.mark()
     ctl.send({ type: 'go', cueId: 'cue-next' })
     await ctl.until('advanced past next', () => ctl.latestState()?.live.standbyCueId === null)
@@ -606,6 +657,66 @@ async function main(): Promise<void> {
     assert.equal(ctl.latestState()?.live.standbyCueId, holdNext, 'stop leaves standby')
     assert.equal(ctl.latestState()?.live.pendingAuto, null, 'stop does not let the following cue run')
     console.log('stop playing cue ok')
+
+    const bed = await addCueId()
+    const sting = await addCueId()
+    const both = await addCueId()
+    ctl.send({ type: 'addAction', cueId: bed, outputId: 'stage-left', kind: 'title' })
+    ctl.send({ type: 'addAction', cueId: sting, outputId: 'stage-right', kind: 'title' })
+    ctl.send({ type: 'addAction', cueId: both, outputId: 'main-audio', kind: 'blackout' })
+    ctl.send({ type: 'addAction', cueId: both, outputId: '', kind: 'playCue' })
+    ctl.send({ type: 'addAction', cueId: both, outputId: '', kind: 'stopCue' })
+    ctl.send({ type: 'updateCue', cueId: sting, continue: 'auto', autoAfterMs: 5000 })
+    await ctl.until('cue controls stored', () => {
+      const cue = ctl.latestState()?.show.cues.find((item) => item.id === both)
+      const actions = cue?.actions ?? []
+      return (
+        actions.some((action) => action.kind === 'playCue') &&
+        actions.some((action) => action.kind === 'stopCue') &&
+        actions.some((action) => action.kind === 'blackout') &&
+        ctl.latestState()?.show.cues.find((item) => item.id === sting)?.continue === 'auto'
+      )
+    })
+    const playAction = ctl.latestState()?.show.cues.find((item) => item.id === both)?.actions.find((action) => action.kind === 'playCue')
+    const stopAction = ctl.latestState()?.show.cues.find((item) => item.id === both)?.actions.find((action) => action.kind === 'stopCue')
+    if (!playAction || !stopAction) throw new Error('missing cue control')
+    ctl.send({ type: 'updateAction', cueId: both, actionId: playAction.id, patch: { targetCueId: sting } })
+    ctl.send({ type: 'updateAction', cueId: both, actionId: stopAction.id, patch: { targetCueId: bed } })
+    await ctl.until('targets stored', () => {
+      const actions = ctl.latestState()?.show.cues.find((item) => item.id === both)?.actions ?? []
+      return actions.find((action) => action.kind === 'playCue')?.targetCueId === sting && actions.find((action) => action.kind === 'stopCue')?.targetCueId === bed
+    })
+    ctl.send({ type: 'setStandby', cueId: bed })
+    await ctl.until('bed standby', () => ctl.latestState()?.live.standbyCueId === bed && ctl.latestState()?.live.pendingAuto === null)
+    ctl.send({ type: 'go', cueId: bed })
+    await ctl.until('bed is up', () => ctl.latestState()?.live.looks['stage-left']?.cueId === bed)
+    ctl.send({ type: 'setStandby', cueId: both })
+    await ctl.until('both standby', () => ctl.latestState()?.live.standbyCueId === both && ctl.latestState()?.live.pendingAuto === null)
+    left.mark()
+    right.mark()
+    audio.mark()
+    ctl.send({ type: 'go', cueId: both })
+    await ctl.until(
+      'sting played and bed stopped',
+      () => ctl.latestState()?.live.looks['stage-right']?.cueId === sting && ctl.latestState()?.live.looks['stage-left'] == null,
+    )
+    const rightFires = right.since('fire').filter((msg) => msg.type === 'fire')
+    const audioFires = audio.since('fire').filter((msg) => msg.type === 'fire')
+    assert.equal(rightFires.length, 1)
+    assert.equal(audioFires.length, 1)
+    assert.equal(rightFires[0]?.type === 'fire' ? rightFires[0].cueId : '', sting)
+    assert.equal(audioFires[0]?.type === 'fire' ? audioFires[0].cueId : '', both)
+    assert.equal(audioFires[0]?.type === 'fire' ? audioFires[0].actions.some((action) => action.kind === 'playCue' || action.kind === 'stopCue') : true, false)
+    const rightGo = rightFires[0]?.type === 'fire' ? rightFires[0].goAt : 0
+    const audioGo = audioFires[0]?.type === 'fire' ? audioFires[0].goAt : 1
+    assert.equal(rightGo, audioGo, 'the other cue starts at the same time')
+    await left.until('stopped bed', () => left.since('panic').length === 1)
+    assert.equal(ctl.latestState()?.live.standbyCueId === sting, false, 'playing another cue does not move standby onto it')
+    assert.equal(ctl.latestState()?.live.pendingAuto, null, 'the played cue does not run its auto follow')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(ctl.latestState()?.live.pendingAuto, null)
+    assert.equal(right.since('fire').filter((msg) => msg.type === 'fire').length, 1, 'the played cue does not fire again')
+    console.log('play and stop cue actions ok')
 
     ctl.send({ type: 'addAction', cueId: tailId, outputId: 'stage-right', kind: 'blackout' })
     await ctl.until('loop action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === tailId)?.actions.length ?? 0) > 0)
@@ -744,6 +855,49 @@ async function main(): Promise<void> {
       assert.equal(left.since('fire').length, 0, 'an OSC cue does not fire screens')
       assert.equal(ctl.latestState()?.live.sent?.[lights.id], '/cue/go 3 "go"')
       console.log(`osc output ok, packet at ${elapsed} ms`)
+
+      ctl.send({
+        type: 'updateOscEmergency',
+        oscPanic: [{ address: '/house/panic', args: [{ type: 'i', value: 1 }] }, { address: '/blackout' }],
+        oscHardStop: [{ address: '/house/stop' }],
+      })
+      await ctl.until(
+        'osc emergency saved',
+        () =>
+          (ctl.latestState()?.show.oscPanic?.length ?? 0) === 2 &&
+          (ctl.latestState()?.show.oscHardStop?.length ?? 0) === 1,
+      )
+      const panicA = udp.next()
+      const panicB = udp.next()
+      ctl.send({ type: 'panic' })
+      const panicPackets = [await panicA, await panicB].map((buf) => buf.toString('hex')).sort()
+      assert.deepEqual(
+        panicPackets,
+        [
+          encodeOsc('/blackout', []).toString('hex'),
+          encodeOsc('/house/panic', [{ type: 'i', value: 1 }]).toString('hex'),
+        ].sort(),
+      )
+      await ctl.until('panic sent label', () => ctl.latestState()?.live.sent?.[lights.id] === '/house/panic 1 · /blackout')
+      console.log('panic OSC fans out to OSC outputs')
+
+      ctl.send({ type: 'updateAction', cueId: 'cue-bars', actionId: 'act-bars-l', patch: { fadeOutMs: 250 } })
+      ctl.send({ type: 'setStandby', cueId: 'cue-bars' })
+      await ctl.until('bars standby for hard stop', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
+      replyReady(left, 'stage-left')
+      left.mark()
+      ctl.send({ type: 'go', cueId: 'cue-bars' })
+      await left.until('bars up for hard stop', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
+      const stopPacket = udp.next()
+      ctl.send({ type: 'fadeStop' })
+      await ctl.until('fade started', () => (ctl.latestState()?.live.fadingUntil ?? 0) > Date.now())
+      ctl.send({ type: 'fadeStop' })
+      assert.equal((await stopPacket).toString('hex'), encodeOsc('/house/stop', []).toString('hex'))
+      await ctl.until('hard stop sent label', () => ctl.latestState()?.live.sent?.[lights.id] === '/house/stop')
+      console.log('hard stop OSC fans out on Esc cut')
+
+      ctl.send({ type: 'updateOscEmergency', oscPanic: [], oscHardStop: [] })
+      await ctl.until('osc emergency cleared', () => !ctl.latestState()?.show.oscPanic && !ctl.latestState()?.show.oscHardStop)
 
       ctl.send({ type: 'addOutput', name: 'Desk', kind: 'midi' })
       await ctl.until('midi output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Desk'))
@@ -1120,7 +1274,11 @@ async function main(): Promise<void> {
     const zipBytes = new Uint8Array(await exported.arrayBuffer())
     const importForm = new FormData()
     importForm.append('file', new Blob([zipBytes]), 'evening.synclab.zip')
-    const imported = await fetch(`http://127.0.0.1:${server.port}/api/projects/import`, { method: 'POST', body: importForm })
+    const imported = await fetch(`http://127.0.0.1:${server.port}/api/projects/import`, {
+      method: 'POST',
+      headers: { 'x-synclab-client': 'ada-client' },
+      body: importForm,
+    })
     const importedBody = await imported.text()
     assert.equal(imported.status, 200, importedBody)
     await ctl.until('imported project', () => ctl.latestState()?.live.activeProjectId !== activeId && ctl.latestState()?.show.name === 'Evening')
@@ -1131,29 +1289,79 @@ async function main(): Promise<void> {
     assert.equal(mediaRes.status, 200)
     const createdRes = await fetch(`http://127.0.0.1:${server.port}/api/projects`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-synclab-client': 'ada-client' },
       body: JSON.stringify({ name: 'Matinee' }),
     })
     assert.equal(createdRes.status, 200)
     await ctl.until('created project', () => ctl.latestState()?.show.name === 'Matinee')
     const createdId = ctl.latestState()?.live.activeProjectId
     assert.ok(createdId && createdId !== importedId)
-    const back = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}/open`, { method: 'POST' })
+    const back = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}/open`, {
+      method: 'POST',
+      headers: { 'x-synclab-client': 'ada-client' },
+    })
     assert.equal(back.status, 200)
     await ctl.until('back to original', () => {
       const state = ctl.latestState()
       return state?.live.activeProjectId === activeId && (state?.show.cues.some((cue) => cue.id === 'cue-blackout') ?? false)
     })
     assert.equal(ctl.latestState()?.live.canRedo, true, 'undo history stays with the project')
-    const deletedNew = await fetch(`http://127.0.0.1:${server.port}/api/projects/${createdId}`, { method: 'DELETE' })
+    const deletedNew = await fetch(`http://127.0.0.1:${server.port}/api/projects/${createdId}`, {
+      method: 'DELETE',
+      headers: { 'x-synclab-client': 'ada-client' },
+    })
     assert.equal(deletedNew.status, 200)
     await ctl.until('new project gone', () => !ctl.latestState()?.live.projects.some((item) => item.id === createdId))
-    const deletedImport = await fetch(`http://127.0.0.1:${server.port}/api/projects/${importedId}`, { method: 'DELETE' })
+    const deletedImport = await fetch(`http://127.0.0.1:${server.port}/api/projects/${importedId}`, {
+      method: 'DELETE',
+      headers: { 'x-synclab-client': 'ada-client' },
+    })
     assert.equal(deletedImport.status, 200)
     await ctl.until('one project left', () => ctl.latestState()?.live.projects.length === 1)
-    const kept = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}`, { method: 'DELETE' })
+    const kept = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}`, {
+      method: 'DELETE',
+      headers: { 'x-synclab-client': 'ada-client' },
+    })
     assert.equal(kept.status, 400)
     console.log('projects, library, and export ok')
+
+    const adaProject = ctl.latestState()?.live.activeProjectId
+    const adaName = ctl.latestState()?.show.name
+    assert.ok(adaProject && adaName)
+    const side = new Peer(server.port)
+    peers.push(side)
+    await side.open()
+    side.send({ type: 'hello', role: 'controller', name: 'Side', clientId: 'side-client' })
+    await side.until('side joined', () => (side.latestState()?.live.controllers.length ?? 0) >= 1)
+    assert.equal(side.latestState()?.live.activeProjectId, adaProject)
+    for (const peer of [left, mirror, right, audio]) peer.mark()
+    const sideProject = await fetch(`http://127.0.0.1:${server.port}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-synclab-client': 'side-client' },
+      body: JSON.stringify({ name: 'Side Show' }),
+    })
+    assert.equal(sideProject.status, 200)
+    await side.until('side show', () => side.latestState()?.show.name === 'Side Show' && side.latestState()?.live.activeProjectId !== adaProject)
+    assert.equal(ctl.latestState()?.live.activeProjectId, adaProject, 'opening a project must not switch the other client')
+    assert.equal(ctl.latestState()?.show.name, adaName)
+    assert.equal(left.since('panic').length, 0, 'the other client\'s outputs stay up')
+    const sideId = side.latestState()?.live.activeProjectId
+    assert.ok(sideId)
+    ctl.send({ type: 'renameShow', name: 'Ada Only' })
+    await ctl.until('ada rename stays local', () => ctl.latestState()?.show.name === 'Ada Only')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(side.latestState()?.show.name, 'Side Show', 'an edit must not change the other client\'s project')
+    ctl.send({ type: 'undo' })
+    await ctl.until('ada name restored', () => ctl.latestState()?.show.name === adaName)
+    const removedSide = await fetch(`http://127.0.0.1:${server.port}/api/projects/${sideId}`, {
+      method: 'DELETE',
+      headers: { 'x-synclab-client': 'side-client' },
+    })
+    assert.equal(removedSide.status, 200)
+    await ctl.until('side project removed', () => !ctl.latestState()?.live.projects.some((item) => item.id === sideId))
+    assert.equal(ctl.latestState()?.show.name, adaName)
+    side.close()
+    console.log('clients keep their own project')
     console.log('verify-sync: ok')
   } finally {
     for (const peer of peers) peer.close()

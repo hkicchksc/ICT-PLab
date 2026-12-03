@@ -18,7 +18,7 @@ export interface KeyBinding {
 export type ShortcutMap = Record<ShortcutAction, KeyBinding>
 
 export const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
-  go: 'GO (fire standby)',
+  go: 'Select cue, then GO',
   standby: 'Set standby on selection',
   playCue: 'Play selected cue',
   selectUp: 'Select previous cue',

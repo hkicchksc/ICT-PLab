@@ -245,7 +245,7 @@ a.text-btn:hover { color: var(--text); background: var(--panel-2); }
 .inspector-body { min-height: 0; display: flex; flex-direction: column; height: 100%; }
 .inspector-scroll, .output-scroll { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 
-.cue-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); position: relative; }
+.cue-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); position: relative; isolation: isolate; }
 .cue-block.is-child .cue-row { padding-left: 16px; }
 .cue-row.is-selected { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--text); }
 .cue-row.is-standby { background: var(--amber-dim); box-shadow: inset 3px 0 0 var(--amber); }
@@ -360,6 +360,28 @@ textarea.note {
 .text-btn:disabled, .add-output button:disabled, .add-action button:disabled { opacity: 0.4; cursor: not-allowed; }
 .stby { color: var(--amber); font-size: 11px; letter-spacing: 0.08em; font-weight: 700; }
 .osc-hit { color: var(--osc); font-size: 11px; letter-spacing: 0.08em; font-weight: 700; }
+.played-hit { color: var(--ok); font-size: 11px; letter-spacing: 0.08em; font-weight: 700; }
+.cue-played-flash {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--go-hot) 38%, transparent);
+  box-shadow: inset 4px 0 0 var(--go-hot);
+  animation: cue-played-fade 1.8s ease-out forwards;
+}
+@keyframes cue-played-fade {
+  0% { opacity: 1; }
+  40% { opacity: 1; }
+  100% { opacity: 0; }
+}
+.cue-grip,
+.twist,
+.twist-spacer,
+.cue-main,
+.cue-play,
+.cue-stop,
+.nudge { position: relative; z-index: 1; }
 .cue-play {
   width: 32px;
   flex: none;
@@ -371,6 +393,7 @@ textarea.note {
   font-size: 12px;
 }
 .cue-play:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--go) 35%, transparent); }
+.cue-play.is-ack { color: var(--ok); background: color-mix(in srgb, var(--go) 42%, transparent); }
 .cue-play:disabled { opacity: 0.3; cursor: not-allowed; }
 .cue-stop {
   width: 32px;
@@ -439,6 +462,19 @@ textarea.note {
 .arg-row input, .arg-row select { width: auto; }
 .arg-row select { width: 96px; flex: 0 0 auto; }
 .arg-row input { flex: 1; min-width: 0; }
+.osc-emergency { gap: 12px; }
+.osc-emergency .output-name { font-size: 14px; margin: 0; }
+.osc-emergency-list { display: flex; flex-direction: column; gap: 10px; }
+.osc-emergency-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0c1116;
+}
+.osc-emergency-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .mono { font-family: ui-monospace, Consolas, monospace; }
 
 .output-card {
@@ -483,6 +519,7 @@ textarea.note {
 .go:disabled { background: #1d2420; color: #66756c; cursor: not-allowed; }
 .transport-meta p { margin: 0; }
 .warn-line { color: var(--amber); }
+.played-line { color: var(--ok); }
 .panic {
   height: 64px;
   min-width: 120px;
