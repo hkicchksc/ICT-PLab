@@ -59,6 +59,13 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         ],
       },
       {
+        heading: 'DMX',
+        paragraphs: [
+          'A DMX output sends one universe from the show server. Choose E1.31 or Art-Net on the output. E1.31 uses UDP 5568. Leave the host blank to multicast that universe, or set a host to unicast it. Art-Net uses UDP 6454 and needs a node address or a broadcast address. The universe is 1–63999 for E1.31, and 0–32767 for Art-Net.',
+          'A cue action sets channel levels from 0 to 255. Channels that cue does not mention stay where they are. A fade of 0 snaps. Panic, and a finished fade-out, take every live DMX universe in this show to zero and hold it. Opening another project releases those universes.',
+        ],
+      },
+      {
         heading: 'Where it runs',
         paragraphs: [
           'In development the controller is on port 5178. The show server, media, and WebSocket are on port 8788, and Vite proxies them. A production build serves the controller and the output pages together on 8788. The server prints LAN addresses on startup. Open those on the other machines.',
@@ -113,6 +120,13 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         paragraphs: [
           '節目伺服器在 UDP 9040 接聽 OSC，除非 OSC_LISTEN 另有指定。控制台會顯示那個埠。/synclab/go 發射待命提示。/synclab/panic 是全黑。/synclab/cue 加上提示編號、提示 id 或提示名稱會發射那個提示，/synclab/cue/1/go 也一樣。子提示是 1.1。',
           '每個提示可以在「OSC 觸發」存自己的位址。按下是沒有參數、true，或大於等於 0.5 的數字。0 不會動作，按住按鈕也不會重複。那個位址會發射提示，並把待命留在原位。提示上的「改為待命」會讓這個位址選中並發射該提示，待命就會像 GO 一樣往下移。',
+        ],
+      },
+      {
+        heading: 'DMX',
+        paragraphs: [
+          'DMX 輸出由節目伺服器送出一個宇宙。在輸出上選擇 E1.31 或 Art-Net。E1.31 使用 UDP 5568。主機留空會對那個宇宙多播，填了主機則單播。Art-Net 使用 UDP 6454，需要節點位址或廣播位址。宇宙在 E1.31 是 1 到 63999，在 Art-Net 是 0 到 32767。',
+          '提示動作設定通道數值，從 0 到 255。這個提示沒有提到的通道維持原位。淡變時間 0 會立刻跳到新數值。全黑，以及淡出完成，會把這個節目正在送的每個 DMX 宇宙降到 0 並保持。開啟另一個專案會放開那些宇宙。',
         ],
       },
       {

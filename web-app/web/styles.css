@@ -497,6 +497,7 @@ textarea.note {
 .arg-row input, .arg-row select { width: auto; }
 .arg-row select { width: 96px; flex: 0 0 auto; }
 .arg-row input { flex: 1; min-width: 0; }
+.arg-at { color: var(--muted); flex: 0 0 auto; }
 .osc-emergency { gap: 12px; }
 .osc-emergency .output-name { font-size: 14px; margin: 0; }
 .osc-emergency-list { display: flex; flex-direction: column; gap: 10px; }

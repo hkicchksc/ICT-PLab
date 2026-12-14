@@ -9,6 +9,7 @@ import { cueByOscToken, deleteCueIds, groupCueIds, moveCueIds, pasteCueList, pla
 import {
   actionSummary,
   cueWarnings,
+  e131Multicast,
   layerFadeMs,
   midiBytes,
   midiPanicBytes,
@@ -20,6 +21,7 @@ import {
   type CueAction,
   type ServerMessage,
 } from '../shared/protocol'
+import { encodeArtDmx, encodeE131, readArtDmx, readE131 } from '../server/dmx'
 import { startServer, type RunningServer } from '../server/index'
 import { sanitizeShow } from '../server/store'
 import { decodeOsc, encodeOsc } from '../server/osc'
@@ -185,7 +187,95 @@ function checkPackets(): void {
   assert.deepEqual(midiBytes({ id: 'm', outputId: 'x', kind: 'midi', midiMessage: 'program', midiChannel: 1, midiData1: 4 }), [0xc0, 4])
   assert.equal(midiPanicBytes().length, 32)
   assert.deepEqual(midiPanicBytes()[0], [0xb0, 120, 0])
-  console.log('osc and midi packets ok')
+  const slots = new Uint8Array(512)
+  slots[0] = 255
+  slots[3] = 10
+  const art = encodeArtDmx(7, 1, slots)
+  assert.equal(art.subarray(0, 8).toString('ascii'), 'Art-Net\0')
+  assert.equal(art.readUInt16LE(8), 0x5000)
+  assert.equal(art.readUInt16BE(10), 14)
+  assert.equal(art.readUInt16BE(16), 512)
+  const artRead = readArtDmx(art)
+  assert.equal(artRead?.universe, 7)
+  assert.equal(artRead?.sequence, 1)
+  assert.equal(artRead?.slots[0], 255)
+  assert.equal(artRead?.slots[3], 10)
+  assert.equal(artRead?.slots[1], 0)
+  assert.equal(e131Multicast(1), '239.255.0.1')
+  assert.equal(e131Multicast(256), '239.255.1.0')
+  assert.equal(e131Multicast(63999), '239.255.249.255')
+  const cid = Buffer.alloc(16, 0xab)
+  const e131 = encodeE131({ cid, sourceName: 'Rig', priority: 150, sequence: 4, universe: 7, slots })
+  assert.equal(e131.length, 638)
+  assert.equal(e131.readUInt16BE(16), 0x726e)
+  assert.equal(e131.readUInt16BE(38), 0x7258)
+  assert.equal(e131.readUInt16BE(115), 0x720b)
+  assert.equal(e131.readUInt16BE(123), 513)
+  assert.equal(e131[125], 0)
+  assert.equal(e131.subarray(44, 47).toString('utf8'), 'Rig')
+  const eRead = readE131(e131)
+  assert.equal(eRead?.priority, 150)
+  assert.equal(eRead?.universe, 7)
+  assert.equal(eRead?.sequence, 4)
+  assert.equal(eRead?.terminated, false)
+  assert.equal(eRead?.slots[0], 255)
+  assert.equal(eRead?.slots[3], 10)
+  assert.equal(eRead?.slots.length, 512)
+  const ended = encodeE131({ cid, sourceName: 'Rig', priority: 100, sequence: 5, universe: 1, slots, terminated: true })
+  assert.equal(readE131(ended)?.terminated, true)
+  const saved = sanitizeShow({
+    name: 'LX',
+    outputs: [{ id: 'rig', name: 'Rig', kind: 'dmx', dmxProtocol: 'e131', dmxUniverse: 7, dmxPriority: 150, port: 5568 }],
+    cues: [
+      {
+        id: 'c1',
+        name: 'Wash',
+        continue: 'manual',
+        actions: [
+          {
+            id: 'a1',
+            outputId: 'rig',
+            kind: 'dmx',
+            dmxSlots: [
+              { channel: 2, value: 8 },
+              { channel: 2, value: 9 },
+              { channel: 0, value: 1 },
+            ],
+            durationMs: 500,
+          },
+        ],
+      },
+    ],
+  })
+  assert.equal(saved.outputs[0]?.dmxProtocol, 'e131')
+  assert.equal(saved.outputs[0]?.dmxUniverse, 7)
+  assert.equal(saved.outputs[0]?.dmxPriority, 150)
+  assert.deepEqual(saved.cues[0]?.actions[0]?.dmxSlots, [{ channel: 2, value: 9 }])
+  assert.equal(saved.cues[0]?.actions[0]?.durationMs, 500)
+  assert.equal(reduceLook(null, 'c1', 1, saved.cues[0]?.actions ?? []), null)
+  assert.equal(actionSummary(saved.cues[0]?.actions[0] ?? { id: 'a1', outputId: 'rig', kind: 'dmx' }), '2@9 · 0.5s')
+  assert.deepEqual(
+    cueWarnings(
+      { id: 'c', name: 'C', continue: 'manual', actions: [{ id: 'a', outputId: 'rig', kind: 'dmx', dmxSlots: [] }] },
+      [{ id: 'rig', name: 'Rig', kind: 'dmx', dmxProtocol: 'artnet' }],
+      [],
+    ),
+    ['Rig has no DMX channels', 'Rig has no Art-Net address'],
+  )
+  assert.equal(parseClientMessage({ type: 'addOutput', name: 'Rig', kind: 'dmx' })?.type, 'addOutput')
+  assert.equal(parseClientMessage({ type: 'updateOutput', outputId: 'rig', dmxProtocol: 'sacn' }), null)
+  assert.equal(parseClientMessage({ type: 'updateOutput', outputId: 'rig', dmxUniverse: 70000 }), null)
+  const dmxPatch = parseClientMessage({
+    type: 'updateOutput',
+    outputId: 'rig',
+    dmxProtocol: 'artnet',
+    dmxUniverse: 4,
+    dmxPriority: 80,
+    host: '',
+    port: 6454,
+  })
+  assert.equal(dmxPatch?.type, 'updateOutput')
+  console.log('osc, midi, and dmx packets ok')
 }
 
 class Peer {
@@ -939,6 +1029,168 @@ async function main(): Promise<void> {
       }
     } finally {
       udp.socket.close()
+    }
+
+    const dmxUdp = await listenUdp()
+    try {
+      ctl.send({ type: 'addOutput', name: 'Rig', kind: 'dmx' })
+      await ctl.until('dmx output', () => !!ctl.latestState()?.show.outputs.some((output) => output.name === 'Rig'))
+      const rig = ctl.latestState()?.show.outputs.find((output) => output.name === 'Rig')
+      if (!rig) throw new Error('missing rig')
+      assert.equal(rig.dmxProtocol ?? 'e131', 'e131')
+      assert.equal(rig.port, 5568)
+      ctl.send({ type: 'addAction', cueId: 'cue-next', outputId: rig.id, kind: 'image' })
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      assert.equal(
+        ctl.latestState()?.show.cues.find((cue) => cue.id === 'cue-next')?.actions.some((action) => action.outputId === rig.id) ?? false,
+        false,
+        'screen media cannot target a DMX output',
+      )
+      const dmxCue = await addCueId()
+      ctl.send({ type: 'addAction', cueId: dmxCue, outputId: rig.id, kind: 'dmx' })
+      await ctl.until('dmx action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === dmxCue)?.actions.length ?? 0) === 1)
+      const dmxActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === dmxCue)?.actions[0]?.id
+      if (!dmxActionId) throw new Error('missing dmx action')
+      ctl.send({
+        type: 'updateOutput',
+        outputId: rig.id,
+        dmxProtocol: 'artnet',
+        dmxUniverse: 7,
+        host: '127.0.0.1',
+        port: dmxUdp.port,
+      })
+      await ctl.until(
+        'artnet destination',
+        () => {
+          const output = ctl.latestState()?.show.outputs.find((item) => item.id === rig.id)
+          return output?.dmxProtocol === 'artnet' && output.port === dmxUdp.port && output.dmxUniverse === 7 && output.host === '127.0.0.1'
+        },
+      )
+      ctl.send({ type: 'setStandby', cueId: dmxCue })
+      await ctl.until(
+        'dmx armed',
+        () => ctl.latestState()?.live.standbyCueId === dmxCue && armOf(ctl, rig.id) === 'armed',
+      )
+      let seen = 0
+      const countPacket = () => {
+        seen += 1
+      }
+      dmxUdp.socket.on('message', countPacket)
+      ctl.send({ type: 'go', cueId: dmxCue })
+      ctl.send({ type: 'panic' })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      dmxUdp.socket.off('message', countPacket)
+      assert.equal(seen, 0, 'panic cancels DMX that has not reached goAt')
+      assert.equal(ctl.latestState()?.live.sent?.[rig.id] ?? null, null)
+      ctl.send({
+        type: 'updateAction',
+        cueId: dmxCue,
+        actionId: dmxActionId,
+        patch: {
+          dmxSlots: [
+            { channel: 1, value: 255 },
+            { channel: 4, value: 10 },
+          ],
+          durationMs: 0,
+        },
+      })
+      await ctl.until('dmx slots', () => ctl.latestState()?.show.cues.find((cue) => cue.id === dmxCue)?.actions[0]?.dmxSlots?.[1]?.value === 10)
+      ctl.send({ type: 'setStandby', cueId: dmxCue })
+      await ctl.until('dmx standby', () => ctl.latestState()?.live.standbyCueId === dmxCue && ctl.latestState()?.live.pendingAuto === null)
+      left.mark()
+      const snapWait = dmxUdp.next()
+      ctl.send({ type: 'go', cueId: dmxCue })
+      const snap = readArtDmx(await snapWait)
+      assert.equal(snap?.universe, 7)
+      assert.equal(snap?.slots[0], 255)
+      assert.equal(snap?.slots[3], 10)
+      assert.equal(snap?.slots[1], 0)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.equal(left.since('fire').length, 0, 'a DMX cue does not fire screens')
+      assert.equal(ctl.latestState()?.live.sent?.[rig.id], '1@255 4@10')
+      const holdCue = await addCueId()
+      ctl.send({ type: 'addAction', cueId: holdCue, outputId: rig.id, kind: 'dmx' })
+      await ctl.until('hold action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === holdCue)?.actions.length ?? 0) === 1)
+      const holdActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === holdCue)?.actions[0]?.id
+      if (!holdActionId) throw new Error('missing hold action')
+      ctl.send({
+        type: 'updateAction',
+        cueId: holdCue,
+        actionId: holdActionId,
+        patch: { dmxSlots: [{ channel: 4, value: 0 }], durationMs: 0 },
+      })
+      await ctl.until('hold slot', () => ctl.latestState()?.show.cues.find((cue) => cue.id === holdCue)?.actions[0]?.dmxSlots?.[0]?.value === 0)
+      ctl.send({ type: 'setStandby', cueId: holdCue })
+      await ctl.until('hold standby', () => ctl.latestState()?.live.standbyCueId === holdCue)
+      const holdWait = dmxUdp.next()
+      ctl.send({ type: 'go', cueId: holdCue })
+      let held = readArtDmx(await holdWait)
+      for (let i = 0; i < 5 && held && !(held.slots[0] === 255 && held.slots[3] === 0); i += 1) held = readArtDmx(await dmxUdp.next())
+      assert.equal(held?.slots[0], 255, 'channels the cue does not mention stay')
+      assert.equal(held?.slots[3], 0)
+      ctl.send({ type: 'panic' })
+      let black = readArtDmx(await dmxUdp.next())
+      for (let i = 0; i < 5 && black && black.slots.some((level) => level !== 0); i += 1) black = readArtDmx(await dmxUdp.next())
+      assert.ok(black && black.slots.every((level) => level === 0), 'panic zeros the universe')
+      await ctl.until('dmx blackout label', () => ctl.latestState()?.live.sent?.[rig.id] === 'Blackout')
+      const fadeCue = await addCueId()
+      ctl.send({ type: 'addAction', cueId: fadeCue, outputId: rig.id, kind: 'dmx' })
+      await ctl.until('fade action', () => (ctl.latestState()?.show.cues.find((cue) => cue.id === fadeCue)?.actions.length ?? 0) === 1)
+      const fadeActionId = ctl.latestState()?.show.cues.find((cue) => cue.id === fadeCue)?.actions[0]?.id
+      if (!fadeActionId) throw new Error('missing fade action')
+      ctl.send({
+        type: 'updateAction',
+        cueId: fadeCue,
+        actionId: fadeActionId,
+        patch: { dmxSlots: [{ channel: 1, value: 255 }], durationMs: 300 },
+      })
+      await ctl.until('fade slot', () => ctl.latestState()?.show.cues.find((cue) => cue.id === fadeCue)?.actions[0]?.durationMs === 300)
+      ctl.send({ type: 'setStandby', cueId: fadeCue })
+      await ctl.until('fade standby', () => ctl.latestState()?.live.standbyCueId === fadeCue && ctl.latestState()?.live.pendingAuto === null)
+      ctl.send({ type: 'go', cueId: fadeCue })
+      let sawStart = false
+      let sawMid = false
+      let finalLevel = -1
+      for (let i = 0; i < 40; i += 1) {
+        const frame = readArtDmx(await dmxUdp.next())
+        const level = frame?.slots[0]
+        if (level === undefined || frame?.slots[3] !== 0) continue
+        if (!sawStart) {
+          if (level === 0) sawStart = true
+          continue
+        }
+        if (level > 0 && level < 255) sawMid = true
+        if (level === 255) {
+          finalLevel = 255
+          break
+        }
+      }
+      assert.equal(finalLevel, 255)
+      assert.ok(sawMid, 'a DMX fade sends intermediate levels')
+      ctl.send({
+        type: 'updateOutput',
+        outputId: rig.id,
+        dmxProtocol: 'e131',
+        dmxUniverse: 7,
+        dmxPriority: 150,
+        host: '127.0.0.1',
+        port: dmxUdp.port,
+      })
+      await ctl.until('e131 destination', () => ctl.latestState()?.show.outputs.find((output) => output.id === rig.id)?.dmxProtocol === 'e131')
+      ctl.send({ type: 'setStandby', cueId: dmxCue })
+      await ctl.until('e131 standby', () => ctl.latestState()?.live.standbyCueId === dmxCue && ctl.latestState()?.live.pendingAuto === null)
+      ctl.send({ type: 'go', cueId: dmxCue })
+      let sacn: ReturnType<typeof readE131> = null
+      for (let i = 0; i < 20 && !sacn; i += 1) sacn = readE131(await dmxUdp.next())
+      assert.ok(sacn, 'E1.31 packet arrived')
+      assert.equal(sacn?.universe, 7)
+      assert.equal(sacn?.priority, 150)
+      assert.equal(sacn?.terminated, false)
+      assert.equal(sacn?.slots[0], 255)
+      assert.equal(sacn?.slots[3], 10)
+      console.log('dmx output ok')
+    } finally {
+      dmxUdp.socket.close()
     }
 
     const preCue = await addCueId()

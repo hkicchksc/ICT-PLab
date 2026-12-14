@@ -21,6 +21,7 @@ Each cue has a name and one or more actions. An action targets one output and is
 - audio (loop, volume)
 - web page URL
 - blackout (clear that output)
+- DMX levels on an E1.31 or Art-Net universe
 
 A cue can also play or stop another cue. Play starts that cue at the same moment. Stop cuts it before this cue's own actions. Standby stays put, and the other cue's After this cue does not run.
 
@@ -116,6 +117,12 @@ Each project has a **Library** under the outputs. Add a file there, or upload it
 Uploads for the open project are stored in `web-app/data/projects/<id>/media/` and the cue list in `show.json` beside it. `web-app/data/projects.json` remembers which project is open. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
 
 The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
+
+## DMX
+
+A DMX output sends one universe from the show server. On the output, choose **E1.31** or **Art-Net**. E1.31 uses UDP **5568**. Leave the host blank to multicast that universe, or set a host to unicast it. Art-Net uses UDP **6454** and needs a node address or a broadcast address such as `255.255.255.255`. The universe is 1–63999 for E1.31, and the 15-bit Art-Net port-address (0–32767) for Art-Net. E1.31 priority defaults to 100.
+
+A cue action lists channel levels from 0 to 255. Channels that cue does not mention stay where they are. A fade of 0 snaps; any longer fade moves those channels from their current levels. The show server keeps sending the universe about once a second so receivers hold it. **Panic** and a finished fade-out take every live DMX universe in this show to zero and hold it there. Opening another project, or removing the output, sends a final zero and, for E1.31, ends the stream.
 
 ## Source layout
 

@@ -205,7 +205,9 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
           <p className="picker-copy">
             {deviceKind === 'osc'
               ? t('OSC is sent by the show server when a cue fires. Set the address on the controller.')
-              : t('MIDI is sent by the show server when a cue fires. Choose the port on the controller.')}
+              : deviceKind === 'midi'
+                ? t('MIDI is sent by the show server when a cue fires. Choose the port on the controller.')
+                : t('DMX is sent by the show server when a cue fires. Set the universe on the controller.')}
           </p>
           <a className="picker-home" href="/">
             {t('Back to controller')}

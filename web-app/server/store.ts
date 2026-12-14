@@ -3,11 +3,15 @@ import path from 'node:path'
 import { normalizeCueList } from '../shared/cue-list'
 import {
   clampAutoAfterMs,
+  clampDmxPriority,
+  clampDmxUniverse,
   clampFadeMs,
   clampMidiByte,
   clampMidiChannel,
   clipText,
+  dmxDefaultPort,
   isCueTriggerAddress,
+  isDmxProtocol,
   isMediaKind,
   isMidiMessage,
   isOscAddress,
@@ -15,6 +19,7 @@ import {
   isUdpPort,
   mediaKindsFor,
   outputKindOf,
+  sanitizeDmxSlots,
   sanitizeOscArgs,
   sanitizeOscMessages,
   type Cue,
@@ -94,11 +99,21 @@ function readOutput(value: unknown): OutputDef | null {
   const id = value.id.trim()
   const name = clipText(value.name, 80)
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || !name) return null
-  const kind = value.kind === 'osc' || value.kind === 'midi' ? value.kind : 'screen'
+  const kind = value.kind === 'osc' || value.kind === 'midi' || value.kind === 'dmx' ? value.kind : 'screen'
   if (kind === 'osc') {
     const host = typeof value.host === 'string' && isOscHost(value.host.trim()) ? value.host.trim() : '127.0.0.1'
     const port = typeof value.port === 'number' && isUdpPort(value.port) ? value.port : 8000
     return { id, name, kind, host, port }
+  }
+  if (kind === 'dmx') {
+    const protocol = isDmxProtocol(value.dmxProtocol) ? value.dmxProtocol : 'e131'
+    const universe = clampDmxUniverse(protocol, typeof value.dmxUniverse === 'number' ? value.dmxUniverse : protocol === 'artnet' ? 0 : 1)
+    const port = typeof value.port === 'number' && isUdpPort(value.port) ? value.port : dmxDefaultPort(protocol)
+    const priority = clampDmxPriority(typeof value.dmxPriority === 'number' ? value.dmxPriority : 100)
+    const host = typeof value.host === 'string' && isOscHost(value.host.trim()) ? value.host.trim() : ''
+    const output: OutputDef = { id, name, kind, dmxProtocol: protocol, dmxUniverse: universe, dmxPriority: priority, port }
+    if (host) output.host = host
+    return output
   }
   if (kind === 'midi') {
     const midiPort = typeof value.midiPort === 'string' ? clipText(value.midiPort.replace(/[\r\n]/g, ''), 200) : ''
@@ -139,6 +154,10 @@ function readAction(value: unknown, outputs: OutputDef[]): CueAction | null {
     action.midiChannel = clampMidiChannel(typeof value.midiChannel === 'number' ? value.midiChannel : 1)
     action.midiData1 = clampMidiByte(typeof value.midiData1 === 'number' ? value.midiData1 : 60, 60)
     action.midiData2 = clampMidiByte(typeof value.midiData2 === 'number' ? value.midiData2 : 127, 127)
+  }
+  if (value.kind === 'dmx') {
+    action.dmxSlots = Array.isArray(value.dmxSlots) ? sanitizeDmxSlots(value.dmxSlots) : [{ channel: 1, value: 255 }]
+    action.durationMs = clampFadeMs(typeof value.durationMs === 'number' ? value.durationMs : 0)
   }
   if (value.kind === 'fade') {
     action.volume = typeof value.volume === 'number' && Number.isFinite(value.volume) ? Math.min(1, Math.max(0, value.volume)) : 0

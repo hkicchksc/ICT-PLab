@@ -3,10 +3,14 @@ import {
   DEFAULT_FADE_MS,
   GO_LEAD_MS,
   actionSummary,
+  clampDmxPriority,
+  clampDmxUniverse,
+  dmxDefaultPort,
   followMaster,
   isCueTriggerAddress,
   isOscAddress,
   isCueControl,
+  isUdpPort,
   mediaKindsFor,
   midiBytes,
   midiPanicBytes,
@@ -18,6 +22,7 @@ import {
   type ClientMessage,
   type Cue,
   type CueAction,
+  type DmxProtocol,
   type LiveSnapshot,
   type MediaAsset,
   type MediaKind,
@@ -40,6 +45,7 @@ import {
   standbyAfterDelete,
   ungroupCueIds,
 } from '../shared/cue-list'
+import { DmxBus, type DmxChange, type DmxEndpoint } from './dmx'
 import { showLog } from './log'
 import { MidiBus } from './midi'
 import { acceptOscPress, OscListener, OscSender, type OscInArg } from './osc'
@@ -142,6 +148,7 @@ export class Hub {
   private readonly oscGap = new Map<string, number>()
   private readonly oscHeld = new Map<string, boolean>()
   private readonly midi = new MidiBus()
+  private readonly dmx = new DmxBus()
   private midiPorts: string[] = []
   private midiWatch: ReturnType<typeof setInterval> | null = null
 
@@ -222,6 +229,7 @@ export class Hub {
     }
     if (this.midiWatch) clearInterval(this.midiWatch)
     this.midiWatch = null
+    this.dmx.close()
     this.osc.close()
     this.oscIn.close()
     this.midi.closeAll()
@@ -348,6 +356,7 @@ export class Hub {
         const output = this.data.outputs.find((item) => item.id === msg.outputId)
         if (!output) return
         output.name = msg.name
+        if (outputKindOf(output) === 'dmx') this.syncDmxOutputs()
         this.commit()
         return
       }
@@ -557,6 +566,10 @@ export class Hub {
         this.fireMidi(cue.id, output, actions, goAt)
         continue
       }
+      if (kind === 'dmx') {
+        this.fireDmx(cue.id, output, actions, goAt)
+        continue
+      }
       const next = reduceLook(this.data.looks[outputId] ?? null, cue.id, goAt, actions)
       if (next) this.data.looks[outputId] = next
       else delete this.data.looks[outputId]
@@ -585,6 +598,7 @@ export class Hub {
       if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
+    this.holdDmxBlack()
     this.sendOscEmergency(osc)
     showLog.warn(osc === 'hardStop' ? 'HARD STOP' : 'PANIC')
     this.eachOutput((conn) => this.send(conn, { type: 'panic' }))
@@ -604,6 +618,7 @@ export class Hub {
     this.clearAuto()
     this.clearGroupRuns()
     this.clearDeviceTimers()
+    this.dmx.fadeOut(this.dmxPrefix(), ms)
     const doneAt = Date.now() + ms
     this.fadingUntil = doneAt
     showLog.info(`FADE ${ms}ms`)
@@ -625,6 +640,7 @@ export class Hub {
       if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
+    this.holdDmxBlack()
     this.sendOscEmergency('hardStop')
     showLog.info('FADE done')
     this.eachOutput((conn) => this.send(conn, { type: 'panic' }))
@@ -653,7 +669,8 @@ export class Hub {
       any = true
       max = Math.max(max, look.visual?.fadeOutMs ?? 0, look.audio?.fadeOutMs ?? 0)
     }
-    return any ? max || DEFAULT_FADE_MS : 0
+    if (!any && !this.dmx.active(this.dmxPrefix())) return 0
+    return max || DEFAULT_FADE_MS
   }
 
   private ended(conn: Conn, msg: Extract<ClientMessage, { type: 'ended' }>): void {
@@ -876,6 +893,12 @@ export class Hub {
       output.host = '127.0.0.1'
       output.port = 8000
     }
+    if (kind === 'dmx') {
+      output.dmxProtocol = 'e131'
+      output.dmxUniverse = 1
+      output.dmxPriority = 100
+      output.port = dmxDefaultPort('e131')
+    }
     this.data.outputs.push(output)
     this.commit()
   }
@@ -886,7 +909,7 @@ export class Hub {
     const kind = outputKindOf(output)
     let changed = false
     if (kind === 'osc') {
-      if (msg.host !== undefined && msg.host !== output.host) {
+      if (msg.host !== undefined && msg.host && msg.host !== output.host) {
         output.host = msg.host
         changed = true
       }
@@ -895,6 +918,7 @@ export class Hub {
         changed = true
       }
     }
+    if (kind === 'dmx') changed = this.applyDmxOutput(output, msg) || changed
     if (kind === 'midi' && msg.midiPort !== undefined) {
       if (msg.midiPort && output.midiPort !== msg.midiPort) {
         output.midiPort = msg.midiPort
@@ -904,7 +928,50 @@ export class Hub {
         changed = true
       }
     }
+    if (changed && kind === 'dmx') this.syncDmxOutputs()
     if (changed) this.commit({ arm: true })
+  }
+
+  private applyDmxOutput(output: OutputDef, msg: Extract<ClientMessage, { type: 'updateOutput' }>): boolean {
+    let protocol: DmxProtocol = output.dmxProtocol === 'artnet' ? 'artnet' : 'e131'
+    let changed = false
+    if (msg.dmxProtocol && msg.dmxProtocol !== protocol) {
+      const previousDefault = dmxDefaultPort(protocol)
+      protocol = msg.dmxProtocol
+      output.dmxProtocol = protocol
+      if (msg.port === undefined && (output.port === previousDefault || output.port === undefined)) output.port = dmxDefaultPort(protocol)
+      if (protocol === 'artnet' && !output.host && msg.host === undefined) output.host = '255.255.255.255'
+      changed = true
+    }
+    if (msg.host !== undefined) {
+      if (msg.host) {
+        if (output.host !== msg.host) {
+          output.host = msg.host
+          changed = true
+        }
+      } else if (output.host) {
+        delete output.host
+        changed = true
+      }
+    }
+    if (msg.port !== undefined && output.port !== msg.port) {
+      output.port = msg.port
+      changed = true
+    }
+    const universe = clampDmxUniverse(protocol, msg.dmxUniverse !== undefined ? msg.dmxUniverse : (output.dmxUniverse ?? (protocol === 'artnet' ? 0 : 1)))
+    if (universe !== output.dmxUniverse) {
+      output.dmxUniverse = universe
+      changed = true
+    }
+    if (msg.dmxPriority !== undefined && msg.dmxPriority !== output.dmxPriority) {
+      output.dmxPriority = msg.dmxPriority
+      changed = true
+    }
+    if (output.dmxPriority === undefined) {
+      output.dmxPriority = 100
+      changed = true
+    }
+    return changed
   }
 
   private updateOscEmergency(msg: Extract<ClientMessage, { type: 'updateOscEmergency' }>): void {
@@ -1010,6 +1077,10 @@ export class Hub {
       if (typeof patch.midiData1 === 'number') action.midiData1 = patch.midiData1
       if (typeof patch.midiData2 === 'number') action.midiData2 = patch.midiData2
     }
+    if (action.kind === 'dmx') {
+      if (Array.isArray(patch.dmxSlots)) action.dmxSlots = patch.dmxSlots
+      if (typeof patch.durationMs === 'number') action.durationMs = patch.durationMs
+    }
     this.commit({ arm: true })
   }
 
@@ -1030,6 +1101,7 @@ export class Hub {
     this.data.outputs = this.data.outputs.filter((output) => output.id !== outputId)
     delete this.data.looks[outputId]
     this.sent.delete(outputId)
+    this.dmx.releaseKey(this.dmxKey(outputId))
     this.commit({ arm: true })
     return null
   }
@@ -1046,6 +1118,7 @@ export class Hub {
     delete action.midiChannel
     delete action.midiData1
     delete action.midiData2
+    delete action.dmxSlots
     delete action.fadeInMs
     delete action.fadeOutMs
     delete action.fadeOthers
@@ -1070,6 +1143,10 @@ export class Hub {
       action.midiChannel = 1
       action.midiData1 = 60
       action.midiData2 = 127
+    }
+    if (kind === 'dmx') {
+      action.dmxSlots = [{ channel: 1, value: 255 }]
+      action.durationMs = 0
     }
   }
 
@@ -1099,6 +1176,68 @@ export class Hub {
     this.atGo(cueId, goAt, () => {
       for (const message of messages) this.midi.send(portName, message)
     })
+  }
+
+  private fireDmx(cueId: string, output: OutputDef, actions: CueAction[], goAt: number): void {
+    this.sent.set(output.id, actions.map(actionSummary).join(' · '))
+    const endpoint = this.dmxEndpoint(output)
+    if (!endpoint) return
+    const changes: DmxChange[] = []
+    for (const action of actions) {
+      if (action.kind !== 'dmx') continue
+      const durationMs = action.durationMs ?? 0
+      for (const slot of action.dmxSlots ?? []) changes.push({ channel: slot.channel, value: slot.value, durationMs })
+    }
+    const key = this.dmxKey(output.id)
+    this.atGo(cueId, goAt, () => {
+      this.dmx.write(key, endpoint, changes)
+    })
+  }
+
+  private dmxEndpoint(output: OutputDef): DmxEndpoint | null {
+    const protocol = output.dmxProtocol === 'artnet' ? 'artnet' : 'e131'
+    const host = output.host?.trim() ?? ''
+    if (protocol === 'artnet' && !host) return null
+    const port = output.port && isUdpPort(output.port) ? output.port : dmxDefaultPort(protocol)
+    return {
+      protocol,
+      host,
+      port,
+      universe: clampDmxUniverse(protocol, output.dmxUniverse ?? (protocol === 'artnet' ? 0 : 1)),
+      priority: clampDmxPriority(output.dmxPriority ?? 100),
+      label: output.name || 'PLab',
+    }
+  }
+
+  private dmxKey(outputId: string): string {
+    return `${this.room.id}\n${outputId}`
+  }
+
+  private dmxPrefix(): string {
+    return `${this.room.id}\n`
+  }
+
+  /** Snap every live DMX universe in this room to zero and keep sending it. */
+  private holdDmxBlack(): void {
+    const hit = new Set(this.dmx.blackout(this.dmxPrefix()))
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'dmx' || !hit.has(this.dmxKey(output.id))) continue
+      this.sent.set(output.id, 'Blackout')
+    }
+  }
+
+  /** Match live streams to the DMX outputs stored on this room. */
+  private syncDmxOutputs(): void {
+    const keep = new Set<string>()
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'dmx') continue
+      const endpoint = this.dmxEndpoint(output)
+      if (!endpoint) continue
+      const key = this.dmxKey(output.id)
+      keep.add(key)
+      this.dmx.retarget(key, endpoint)
+    }
+    this.dmx.releaseMissing(this.dmxPrefix(), keep)
   }
 
   private atGo(cueId: string, goAt: number, run: () => void): void {
@@ -1472,6 +1611,7 @@ export class Hub {
     for (const outputId of Object.keys(this.data.looks)) {
       if (!this.data.outputs.some((output) => output.id === outputId)) delete this.data.looks[outputId]
     }
+    this.syncDmxOutputs()
     const srcs = new Set<string>()
     this.collectSrcs(next, srcs)
     this.collectLookSrcs(srcs)
@@ -1517,6 +1657,12 @@ export class Hub {
     if (output && outputKindOf(output) === 'midi') {
       if (actions.length === 0) return 'holding'
       return output.midiPort && this.midiPorts.includes(output.midiPort) ? 'armed' : 'loading'
+    }
+    if (output && outputKindOf(output) === 'dmx') {
+      if (actions.length === 0) return 'holding'
+      if (output.dmxProtocol === 'artnet' && !output.host) return 'loading'
+      const ready = actions.every((action) => (action.dmxSlots?.length ?? 0) > 0)
+      return ready ? 'armed' : 'loading'
     }
     if (actions.length === 0) return 'holding'
     const conns = this.conns.filter((conn) => conn.role === 'output' && conn.outputId === outputId && conn.projectId === this.room.id)
@@ -1711,6 +1857,7 @@ export class Hub {
       this.clearGroupRuns()
       this.clearFade()
       this.clearDeviceTimers()
+      this.dmx.releasePrefix(this.dmxPrefix())
     })
     this.rooms.delete(id)
     if (this.room?.id === id) {
@@ -1766,6 +1913,7 @@ export class Hub {
       if (outputKindOf(output) !== 'midi' || !output.midiPort || !this.midiPorts.includes(output.midiPort)) continue
       for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
     }
+    this.dmx.releasePrefix(this.dmxPrefix())
     for (const conn of this.conns) {
       if (conn.role !== 'output' || conn.projectId !== this.room.id) continue
       conn.armCueId = null

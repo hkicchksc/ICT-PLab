@@ -5,8 +5,10 @@ import {
   DEFAULT_FADE_MS,
   MAX_AUTO_AFTER_MS,
   MAX_FADE_MS,
+  clampDmxUniverse,
   clampFadeMs,
   cueWarnings,
+  dmxDefaultPort,
   isCueControl,
   isCueTriggerAddress,
   isOscAddress,
@@ -20,6 +22,7 @@ import {
   type CueContinue,
   type LiveSnapshot,
   type MediaAsset,
+  type DmxProtocol,
   type MediaKind,
   type MidiMessageKind,
   type OscArg,
@@ -80,6 +83,16 @@ function localSummary(action: CueAction): string {
     if (action.midiMessage === 'program') return t('Program {program} · ch {channel}', { program: data1, channel })
     return t('Note {note} · {velocity} · ch {channel}', { note: data1, velocity: data2, channel })
   }
+  if (action.kind === 'dmx') {
+    const slots = action.dmxSlots ?? []
+    const body = slots
+      .slice(0, 4)
+      .map((slot) => `${slot.channel}@${slot.value}`)
+      .join(' ')
+    const extra = slots.length > 4 ? ` +${slots.length - 4}` : ''
+    const fade = action.durationMs ? ` · ${formatSeconds(action.durationMs)}` : ''
+    return `${body || t('DMX')}${extra}${fade}`
+  }
   if (action.kind === 'playCue') return t('Play cue')
   if (action.kind === 'stopCue') return t('Stop cue')
   if (action.kind === 'title') return action.titleText?.trim() || t('Title')
@@ -101,6 +114,7 @@ const KIND_LABEL: Record<MediaKind, string> = {
   blackout: 'Blackout',
   osc: 'OSC',
   midi: 'MIDI',
+  dmx: 'DMX',
   fade: 'Fade',
   title: 'Title',
   playCue: 'Play cue',
@@ -110,10 +124,18 @@ const KIND_LABEL: Record<MediaKind, string> = {
 const CUE_TARGET = '__cue__'
 const CUE_CONTROL_KINDS: readonly MediaKind[] = ['playCue', 'stopCue']
 
+function outputKindTag(kind: OutputKind): string {
+  if (kind === 'osc') return 'OSC'
+  if (kind === 'midi') return 'MIDI'
+  if (kind === 'dmx') return 'DMX'
+  return ''
+}
+
 function devicePill(kind: OutputKind, presence: OutputPresence | undefined): { text: string; tone: string } {
   if (!presence || presence.arm === 'holding') return { text: t('Idle'), tone: 'holding' }
   if (presence.arm === 'armed') return { text: t('Ready'), tone: 'armed' }
-  return { text: t(kind === 'osc' ? 'Set address' : 'Choose port'), tone: 'loading' }
+  const label = kind === 'midi' ? 'Choose port' : kind === 'dmx' ? 'Set channels' : 'Set address'
+  return { text: t(label), tone: 'loading' }
 }
 
 function lookLabel(look: OutputLook | null): string {
@@ -1446,7 +1468,7 @@ export function ControllerApp() {
                     />
                     <span className={`pill ${pill.tone}`}>{pill.text}</span>
                   </div>
-                  {kind !== 'screen' && <p className="kind-tag">{kind === 'osc' ? 'OSC' : 'MIDI'}</p>}
+                  {kind !== 'screen' && <p className="kind-tag">{outputKindTag(kind)}</p>}
                   <p className="now">{t('Now: {text}', { text: now })}</p>
                   {kind === 'osc' && (
                     <>
@@ -1493,6 +1515,14 @@ export function ControllerApp() {
                       </select>
                       {(live?.midiPorts.length ?? 0) === 0 && <span className="hint">{t('No MIDI ports found on the show server.')}</span>}
                     </label>
+                  )}
+                  {kind === 'dmx' && (
+                    <DmxOutputFields
+                      output={output}
+                      locked={!!show.locked}
+                      onError={setError}
+                      onChange={(patch) => send({ type: 'updateOutput', outputId: output.id, ...patch })}
+                    />
                   )}
                   {kind === 'screen' && (
                     <>
@@ -1550,6 +1580,7 @@ export function ControllerApp() {
                 <option value="screen">{t('Screen')}</option>
                 <option value="osc">OSC</option>
                 <option value="midi">MIDI</option>
+                <option value="dmx">DMX</option>
               </select>
               <button type="submit" disabled={!!show?.locked}>
                 {t('Add')}
@@ -2233,10 +2264,10 @@ function CueInspector({
               ) : (
               <>
               <label className="field">
-                <FieldLabel tip={t('The screen, OSC, or MIDI output this action targets when the cue fires.')}>{t('Output')}</FieldLabel>
+                <FieldLabel tip={t('The screen, OSC, MIDI, or DMX output this action targets when the cue fires.')}>{t('Output')}</FieldLabel>
                 <select value={action.outputId} onChange={(event) => onPatch(action.id, { outputId: event.target.value })}>
                   {outputs.map((output) => {
-                    const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
+                    const tag = outputKindTag(outputKindOf(output))
                     return (
                       <option key={output.id} value={output.id}>
                         {tag ? `${output.name} · ${tag}` : output.name}
@@ -2261,6 +2292,7 @@ function CueInspector({
               )}
               {action.kind === 'osc' && <OscFields action={action} onPatch={(patch) => onPatch(action.id, patch)} onError={onError} />}
               {action.kind === 'midi' && <MidiFields action={action} onPatch={(patch) => onPatch(action.id, patch)} />}
+              {action.kind === 'dmx' && <DmxFields action={action} onPatch={(patch) => onPatch(action.id, patch)} />}
               {action.kind === 'webpage' && (
                 <label className="field">
                   <FieldLabel tip={t('The web page that output opens when the cue fires.')}>{t('Page URL')}</FieldLabel>
@@ -2393,7 +2425,7 @@ function CueInspector({
           <select value={draftOutput} onChange={(event) => setDraftOutput(event.target.value)} aria-label={t('Output for the new action')}>
             <option value={CUE_TARGET}>{t('Another cue')}</option>
             {outputs.map((output) => {
-              const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
+              const tag = outputKindTag(outputKindOf(output))
               return (
                 <option key={output.id} value={output.id}>
                   {tag ? `${output.name} · ${tag}` : output.name}
@@ -2961,16 +2993,170 @@ function FloatField({ value, onCommit }: { value: number; onCommit: (value: numb
   )
 }
 
+function DmxOutputFields({
+  output,
+  locked,
+  onError,
+  onChange,
+}: {
+  output: ShowFile['outputs'][number]
+  locked: boolean
+  onError: (message: string) => void
+  onChange: (patch: { host?: string; port?: number; dmxProtocol?: DmxProtocol; dmxUniverse?: number; dmxPriority?: number }) => void
+}) {
+  const protocol: DmxProtocol = output.dmxProtocol === 'artnet' ? 'artnet' : 'e131'
+  const universe = output.dmxUniverse ?? (protocol === 'artnet' ? 0 : 1)
+  return (
+    <>
+      <label className="field">
+        <FieldLabel tip={t('The protocol this output uses to send DMX. E1.31 is sACN. Art-Net uses the ArtDmx port-address as the universe.')}>{t('Protocol')}</FieldLabel>
+        <select
+          aria-label={t('{name} protocol', { name: output.name })}
+          value={protocol}
+          disabled={locked}
+          onChange={(event) => {
+            const next: DmxProtocol = event.target.value === 'artnet' ? 'artnet' : 'e131'
+            const patch: { dmxProtocol: DmxProtocol; dmxUniverse: number; port?: number; host?: string } = {
+              dmxProtocol: next,
+              dmxUniverse: clampDmxUniverse(next, output.dmxUniverse ?? (protocol === 'artnet' ? 0 : 1)),
+            }
+            if ((output.port ?? dmxDefaultPort(protocol)) === dmxDefaultPort(protocol)) patch.port = dmxDefaultPort(next)
+            if (next === 'artnet' && !output.host) patch.host = '255.255.255.255'
+            onChange(patch)
+          }}
+        >
+          <option value="e131">E1.31</option>
+          <option value="artnet">Art-Net</option>
+        </select>
+      </label>
+      <label className="field">
+        <FieldLabel tip={t('E1.31 universe, from 1 to 63999. Art-Net uses the 15-bit port-address, from 0 to 32767.')}>{t('Universe')}</FieldLabel>
+        <IntField
+          value={universe}
+          min={protocol === 'artnet' ? 0 : 1}
+          max={protocol === 'artnet' ? 32767 : 63999}
+          ariaLabel={t('{name} universe', { name: output.name })}
+          disabled={locked}
+          onCommit={(dmxUniverse) => onChange({ dmxUniverse: clampDmxUniverse(protocol, dmxUniverse) })}
+        />
+      </label>
+      {protocol === 'e131' && (
+        <label className="field">
+          <FieldLabel tip={t('E1.31 priority, from 0 to 200. 100 is the usual default. Art-Net does not use this.')}>{t('Priority')}</FieldLabel>
+          <IntField
+            value={output.dmxPriority ?? 100}
+            min={0}
+            max={200}
+            ariaLabel={t('{name} priority', { name: output.name })}
+            disabled={locked}
+            onCommit={(dmxPriority) => onChange({ dmxPriority })}
+          />
+        </label>
+      )}
+      <label className="field">
+        <FieldLabel tip={t('Where this universe is sent. Leave this blank and E1.31 multicasts. Art-Net needs a node address or a broadcast address.')}>{t('Host')}</FieldLabel>
+        <HostField
+          value={output.host ?? ''}
+          allowEmpty={protocol === 'e131'}
+          placeholder={protocol === 'e131' ? t('Multicast') : undefined}
+          ariaLabel={t('DMX host')}
+          disabled={locked}
+          onCommit={(host) => onChange({ host })}
+          onError={onError}
+        />
+        {protocol === 'e131' && !output.host && <span className="hint">{t('Blank sends this E1.31 universe as multicast.')}</span>}
+      </label>
+      <label className="field">
+        <FieldLabel tip={t('The UDP port on that computer. E1.31 is usually 5568. Art-Net is usually 6454.')}>{t('Port')}</FieldLabel>
+        <IntField
+          value={output.port ?? dmxDefaultPort(protocol)}
+          min={1}
+          max={65535}
+          ariaLabel={t('{name} port', { name: output.name })}
+          disabled={locked}
+          onCommit={(port) => onChange({ port })}
+        />
+      </label>
+    </>
+  )
+}
+
+function DmxFields({ action, onPatch }: { action: CueAction; onPatch: (patch: ActionPatch) => void }) {
+  const slots = action.dmxSlots ?? []
+  return (
+    <>
+      <div className="osc-args">
+        <FieldLabel tip={t('The DMX channels this cue sets, from 1 to 512. Channels left out stay at their last level.')}>{t('Channels')}</FieldLabel>
+        {slots.map((slot, index) => (
+          <div className="arg-row" key={`${index}-${slot.channel}`}>
+            <IntField
+              value={slot.channel}
+              min={1}
+              max={512}
+              ariaLabel={t('DMX channel')}
+              onCommit={(channel) => onPatch({ dmxSlots: slots.map((item, itemIndex) => (itemIndex === index ? { ...item, channel } : item)) })}
+            />
+            <span className="arg-at">@</span>
+            <IntField
+              value={slot.value}
+              min={0}
+              max={255}
+              ariaLabel={t('DMX level')}
+              onCommit={(value) => onPatch({ dmxSlots: slots.map((item, itemIndex) => (itemIndex === index ? { ...item, value } : item)) })}
+            />
+            <button
+              type="button"
+              className="text-btn"
+              aria-label={t('Remove channel')}
+              onClick={() => onPatch({ dmxSlots: slots.filter((_, itemIndex) => itemIndex !== index) })}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className="text-btn"
+          disabled={slots.length >= 512}
+          onClick={() => {
+            const used = new Set(slots.map((slot) => slot.channel))
+            let channel = 1
+            while (used.has(channel) && channel < 512) channel += 1
+            onPatch({ dmxSlots: [...slots, { channel, value: 255 }] })
+          }}
+        >
+          {t('Add channel')}
+        </button>
+      </div>
+      <label className="field">
+        <FieldLabel tip={t('How long these channels take to reach the new levels. 0 snaps.')}>{t('Fade')}</FieldLabel>
+        <SecondsField
+          ms={action.durationMs ?? 0}
+          maxMs={MAX_FADE_MS}
+          ariaLabel={t('DMX fade')}
+          onCommit={(durationMs) => onPatch({ durationMs: clampFadeMs(durationMs) })}
+        />
+      </label>
+    </>
+  )
+}
+
 function HostField({
   value,
   onCommit,
   onError,
   disabled,
+  allowEmpty = false,
+  placeholder,
+  ariaLabel = 'OSC host',
 }: {
   value: string
   onCommit: (host: string) => void
   onError: (message: string) => void
   disabled?: boolean
+  allowEmpty?: boolean
+  placeholder?: string
+  ariaLabel?: string
 }) {
   const [draft, setDraft] = useState(value)
   const focused = useRef(false)
@@ -2979,9 +3165,10 @@ function HostField({
   }, [value])
   return (
     <input
-      aria-label={t('OSC host')}
+      aria-label={t(ariaLabel)}
       spellCheck={false}
       disabled={disabled}
+      placeholder={placeholder}
       value={draft}
       onFocus={() => {
         focused.current = true
@@ -2990,8 +3177,13 @@ function HostField({
       onBlur={() => {
         focused.current = false
         const next = draft.trim()
-        if (!next || next === value) {
+        if (next === value) {
           setDraft(value)
+          return
+        }
+        if (!next) {
+          if (allowEmpty) onCommit('')
+          else setDraft(value)
           return
         }
         if (!isOscHost(next)) {

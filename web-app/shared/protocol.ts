@@ -4,8 +4,9 @@ export const DEFAULT_AUTO_AFTER_MS = 5000
 export const MAX_FADE_MS = 60_000
 export const DEFAULT_FADE_MS = 1000
 
-export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout' | 'osc' | 'midi' | 'fade' | 'title' | 'playCue' | 'stopCue'
-export type OutputKind = 'screen' | 'osc' | 'midi'
+export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout' | 'osc' | 'midi' | 'dmx' | 'fade' | 'title' | 'playCue' | 'stopCue'
+export type OutputKind = 'screen' | 'osc' | 'midi' | 'dmx'
+export type DmxProtocol = 'e131' | 'artnet'
 export type CueContinue = 'manual' | 'auto' | 'follow'
 export type OscArgType = 'i' | 'f' | 's' | 'T' | 'F'
 export type MidiMessageKind = 'noteOn' | 'noteOff' | 'cc' | 'program'
@@ -32,16 +33,56 @@ export function clampFadeMs(value: number): number {
   return Math.min(MAX_FADE_MS, Math.max(0, Math.round(value)))
 }
 
+/** One DMX channel in a cue. Channel is 1–512 and value is 0–255. */
+export interface DmxSlot {
+  channel: number
+  value: number
+}
+
+export function dmxDefaultPort(protocol: DmxProtocol): number {
+  return protocol === 'artnet' ? 6454 : 5568
+}
+
+export function isDmxProtocol(value: unknown): value is DmxProtocol {
+  return value === 'e131' || value === 'artnet'
+}
+
+/** E1.31 is 1–63999. Art-Net is the 15-bit port-address, 0–32767. */
+export function clampDmxUniverse(protocol: DmxProtocol, value: number): number {
+  if (!Number.isFinite(value)) return protocol === 'artnet' ? 0 : 1
+  const rounded = Math.round(value)
+  if (protocol === 'artnet') return Math.min(32767, Math.max(0, rounded))
+  return Math.min(63999, Math.max(1, rounded))
+}
+
+/** E1.31 priority. 100 is the usual default. */
+export function clampDmxPriority(value: number): number {
+  if (!Number.isFinite(value)) return 100
+  return Math.min(200, Math.max(0, Math.round(value)))
+}
+
+/** sACN multicast address for a universe. */
+export function e131Multicast(universe: number): string {
+  const u = clampDmxUniverse('e131', universe)
+  return `239.255.${(u >> 8) & 0xff}.${u & 0xff}`
+}
+
 export interface OutputDef {
   id: string
   name: string
-  /** Missing kind is a screen. Older show files predate OSC and MIDI outputs. */
+  /** Missing kind is a screen. Older show files predate OSC, MIDI, and DMX outputs. */
   kind?: OutputKind
-  /** OSC destination. */
+  /** OSC or DMX destination. An empty host on E1.31 means multicast. */
   host?: string
   port?: number
   /** MIDI output port name on the show server. */
   midiPort?: string
+  /** E1.31 or Art-Net. Missing protocol on a DMX output is E1.31. */
+  dmxProtocol?: DmxProtocol
+  /** E1.31 universe 1–63999, or Art-Net port-address 0–32767. */
+  dmxUniverse?: number
+  /** E1.31 priority 0–200. Art-Net ignores it. */
+  dmxPriority?: number
 }
 
 export interface CueAction {
@@ -61,6 +102,8 @@ export interface CueAction {
   midiData1?: number
   /** Velocity or control value, 0–127 */
   midiData2?: number
+  /** DMX channels this cue sets. Channels left out stay at their last level. */
+  dmxSlots?: DmxSlot[]
   /** Ramp this layer in from silence or from transparent. */
   fadeInMs?: number
   /** Ramp this layer out when a later cue replaces it. */
@@ -186,7 +229,7 @@ export interface LiveSnapshot {
   looks: Record<string, OutputLook | null>
   controllers: ControllerPresence[]
   outputs: OutputPresence[]
-  /** Last OSC or MIDI message fired on each output. Screens stay null. */
+  /** Last OSC, MIDI, or DMX message fired on each output. Screens stay null. */
   sent: Record<string, string | null>
   /** MIDI output names currently available on the show server. */
   midiPorts: string[]
@@ -218,6 +261,7 @@ export interface ActionPatch {
   midiChannel?: number
   midiData1?: number
   midiData2?: number
+  dmxSlots?: DmxSlot[]
   fadeInMs?: number
   fadeOutMs?: number
   fadeOthers?: boolean
@@ -242,7 +286,16 @@ export type ClientMessage =
   | { type: 'clock'; seq: number; clientSent: number }
   | { type: 'armStatus'; cueId: string; outputId: string; ready: boolean }
   | { type: 'addOutput'; name: string; kind: OutputKind }
-  | { type: 'updateOutput'; outputId: string; host?: string; port?: number; midiPort?: string }
+  | {
+      type: 'updateOutput'
+      outputId: string
+      host?: string
+      port?: number
+      midiPort?: string
+      dmxProtocol?: DmxProtocol
+      dmxUniverse?: number
+      dmxPriority?: number
+    }
   | { type: 'updateOscEmergency'; oscPanic?: OscMessage[]; oscHardStop?: OscMessage[] }
   | { type: 'renameOutput'; outputId: string; name: string }
   | { type: 'removeOutput'; outputId: string }
@@ -285,7 +338,7 @@ export type ServerMessage =
   | { type: 'fadeOut'; doneAt: number }
   | { type: 'rejected'; reason: string }
 
-const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'fade', 'title', 'playCue', 'stopCue']
+const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'dmx', 'fade', 'title', 'playCue', 'stopCue']
 const SCREEN_KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'fade', 'title']
 const MIDI_MESSAGES: readonly MidiMessageKind[] = ['noteOn', 'noteOff', 'cc', 'program']
 
@@ -302,8 +355,13 @@ export function isCueControl(kind: MediaKind): boolean {
   return kind === 'playCue' || kind === 'stopCue'
 }
 
+/** OSC, MIDI, and DMX leave the picture and the audio bed alone. */
+export function isDirectKind(kind: MediaKind): boolean {
+  return kind === 'osc' || kind === 'midi' || kind === 'dmx'
+}
+
 export function isOutputKind(value: unknown): value is OutputKind {
-  return value === 'screen' || value === 'osc' || value === 'midi'
+  return value === 'screen' || value === 'osc' || value === 'midi' || value === 'dmx'
 }
 
 export function isMidiMessage(value: unknown): value is MidiMessageKind {
@@ -311,13 +369,34 @@ export function isMidiMessage(value: unknown): value is MidiMessageKind {
 }
 
 export function outputKindOf(output: Pick<OutputDef, 'kind'>): OutputKind {
-  return output.kind === 'osc' || output.kind === 'midi' ? output.kind : 'screen'
+  if (output.kind === 'osc' || output.kind === 'midi' || output.kind === 'dmx') return output.kind
+  return 'screen'
 }
 
 export function mediaKindsFor(kind: OutputKind): readonly MediaKind[] {
   if (kind === 'osc') return ['osc']
   if (kind === 'midi') return ['midi']
+  if (kind === 'dmx') return ['dmx']
   return SCREEN_KINDS
+}
+
+/** Up to 512 channels. The last value for a channel wins. Invalid rows are dropped. */
+export function sanitizeDmxSlots(value: unknown): DmxSlot[] {
+  if (!Array.isArray(value)) return []
+  const byChannel = new Map<number, number>()
+  for (const item of value) {
+    if (!isRecord(item)) continue
+    const channel = typeof item.channel === 'number' ? Math.round(item.channel) : Number.NaN
+    const level = typeof item.value === 'number' ? Math.round(item.value) : Number.NaN
+    if (!Number.isInteger(channel) || channel < 1 || channel > 512) continue
+    if (!Number.isInteger(level) || level < 0 || level > 255) continue
+    if (!byChannel.has(channel) && byChannel.size >= 512) continue
+    byChannel.set(channel, level)
+  }
+  return [...byChannel.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 512)
+    .map(([channel, level]) => ({ channel, value: level }))
 }
 
 export function isOscAddress(value: string): boolean {
@@ -444,6 +523,17 @@ export function actionSummary(action: CueAction): string {
     if (action.midiMessage === 'program') return `Program ${data1} · ch ${channel}`
     return `Note ${data1} · ${data2} · ch ${channel}`
   }
+  if (action.kind === 'dmx') {
+    const slots = action.dmxSlots ?? []
+    const body = slots
+      .slice(0, 8)
+      .map((slot) => `${slot.channel}@${slot.value}`)
+      .join(' ')
+    const more = slots.length > 8 ? ` +${slots.length - 8}` : ''
+    const seconds = (action.durationMs ?? 0) / 1000
+    const fade = action.durationMs ? ` · ${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)}s` : ''
+    return `${body || 'DMX'}${more}${fade}`
+  }
   if (action.kind === 'playCue') return 'Play cue'
   if (action.kind === 'stopCue') return 'Stop cue'
   if (action.kind === 'fade') return `Fade to ${Math.round((action.volume ?? 0) * 100)}%`
@@ -462,6 +552,7 @@ export function followMaster(cue: Cue): CueAction | null {
 
 export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[]): string[] {
   const warnings: string[] = []
+  const artnetHosts = new Set<string>()
   for (const action of cue.actions) {
     if (isCueControl(action.kind)) {
       if (!action.targetCueId) warnings.push(action.kind === 'stopCue' ? 'Stop needs a cue' : 'Play needs a cue')
@@ -479,6 +570,11 @@ export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[])
     if (action.kind === 'webpage' && !action.src) warnings.push(`${name} is missing a page`)
     if (action.kind === 'title' && !action.titleText?.trim()) warnings.push(`${name} title is empty`)
     if (action.kind === 'osc' && (!action.oscAddress || !isOscAddress(action.oscAddress))) warnings.push(`${name} OSC address is missing`)
+    if (action.kind === 'dmx' && !(action.dmxSlots?.length)) warnings.push(`${name} has no DMX channels`)
+    if (outputKindOf(output) === 'dmx' && output.dmxProtocol === 'artnet' && !output.host && !artnetHosts.has(output.id)) {
+      artnetHosts.add(output.id)
+      warnings.push(`${name} has no Art-Net address`)
+    }
     if (outputKindOf(output) === 'midi') {
       if (!output.midiPort) warnings.push(`${name} has no MIDI port`)
       else if (!midiPorts.includes(output.midiPort)) warnings.push(`${name} MIDI port is missing`)
@@ -497,7 +593,7 @@ export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[])
 export function layerIncoming(actions: CueAction[], slot: LayerSlot): CueAction | undefined {
   let found: CueAction | undefined
   for (const action of actions) {
-    if (action.kind === 'osc' || action.kind === 'midi' || action.kind === 'fade' || isCueControl(action.kind)) continue
+    if (isDirectKind(action.kind) || action.kind === 'fade' || isCueControl(action.kind)) continue
     if (action.kind === 'blackout') {
       found = action
       continue
@@ -509,7 +605,7 @@ export function layerIncoming(actions: CueAction[], slot: LayerSlot): CueAction 
 
 /** How long the outgoing layer fades away, and how long the incoming layer fades in. */
 export function layerFadeMs(outgoing: CueAction | null, incoming: CueAction | undefined): { outMs: number; inMs: number } {
-  if (!incoming || incoming.kind === 'fade' || incoming.kind === 'osc' || incoming.kind === 'midi' || isCueControl(incoming.kind)) return { outMs: 0, inMs: 0 }
+  if (!incoming || incoming.kind === 'fade' || isDirectKind(incoming.kind) || isCueControl(incoming.kind)) return { outMs: 0, inMs: 0 }
   const inMs = incoming.kind === 'blackout' ? 0 : incoming.fadeInMs ?? 0
   if (!outgoing) return { outMs: 0, inMs }
   if (incoming.kind === 'blackout') return { outMs: incoming.fadeOutMs ?? outgoing.fadeOutMs ?? 0, inMs: 0 }
@@ -606,6 +702,10 @@ function readPatch(value: unknown): ActionPatch | null {
     if (typeof value.midiData2 !== 'number') return null
     patch.midiData2 = clampMidiByte(value.midiData2, 0)
   }
+  if ('dmxSlots' in value) {
+    if (!Array.isArray(value.dmxSlots)) return null
+    patch.dmxSlots = sanitizeDmxSlots(value.dmxSlots)
+  }
   if ('fadeInMs' in value) {
     if (typeof value.fadeInMs !== 'number') return null
     patch.fadeInMs = clampFadeMs(value.fadeInMs)
@@ -667,13 +767,30 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       const msg: Extract<ClientMessage, { type: 'updateOutput' }> = { type: 'updateOutput', outputId }
       let any = false
       if ('host' in value) {
-        if (typeof value.host !== 'string' || !isOscHost(value.host.trim())) return null
-        msg.host = value.host.trim()
+        if (typeof value.host !== 'string') return null
+        const host = value.host.trim()
+        if (host && !isOscHost(host)) return null
+        msg.host = host
         any = true
       }
       if ('port' in value) {
         if (typeof value.port !== 'number' || !isUdpPort(value.port)) return null
         msg.port = value.port
+        any = true
+      }
+      if ('dmxProtocol' in value) {
+        if (!isDmxProtocol(value.dmxProtocol)) return null
+        msg.dmxProtocol = value.dmxProtocol
+        any = true
+      }
+      if ('dmxUniverse' in value) {
+        if (typeof value.dmxUniverse !== 'number' || !Number.isInteger(value.dmxUniverse) || value.dmxUniverse < 0 || value.dmxUniverse > 63999) return null
+        msg.dmxUniverse = value.dmxUniverse
+        any = true
+      }
+      if ('dmxPriority' in value) {
+        if (typeof value.dmxPriority !== 'number' || !Number.isInteger(value.dmxPriority) || value.dmxPriority < 0 || value.dmxPriority > 200) return null
+        msg.dmxPriority = value.dmxPriority
         any = true
       }
       if ('midiPort' in value) {
@@ -923,7 +1040,7 @@ function cloneAction(action: CueAction): CueAction {
  * Fold a cue's actions for one output onto the look already playing there.
  * Image, web page, and title replace the picture. Video replaces the picture.
  * Audio replaces the audio bed. Blackout clears both. A fade ducks the
- * current level and leaves the media in place. OSC, MIDI, and play or stop
+ * current level and leaves the media in place. OSC, MIDI, DMX, and play or stop
  * actions leave the picture and the audio bed alone.
  */
 export function reduceLook(
@@ -937,7 +1054,7 @@ export function reduceLook(
   let audioLevel = prev?.audioLevel
   let visualLevel = prev?.visualLevel
   for (const action of actions) {
-    if (action.kind === 'osc' || action.kind === 'midi' || isCueControl(action.kind)) continue
+    if (isDirectKind(action.kind) || isCueControl(action.kind)) continue
     if (action.kind === 'fade') {
       const level = Math.min(1, Math.max(0, action.volume ?? 0))
       audioLevel = level
