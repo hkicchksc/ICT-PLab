@@ -5,7 +5,6 @@ import {
   DEFAULT_FADE_MS,
   MAX_AUTO_AFTER_MS,
   MAX_FADE_MS,
-  actionSummary,
   clampFadeMs,
   cueWarnings,
   isCueControl,
@@ -31,6 +30,7 @@ import {
   type OutputPresence,
   type ShowFile,
 } from '@shared/protocol'
+import { LangSwitch, localizeWarning, t, useI18n } from '../i18n'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
 import { clampPanelWidth, loadLayout, saveLayout, workspaceColumns, type PanelLayout } from './layout'
 import { SettingsDialog } from './SettingsDialog'
@@ -69,9 +69,28 @@ function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   return fetch(input, { ...init, headers })
 }
 
+function localSummary(action: CueAction): string {
+  if (action.kind === 'fade') return t('Fade to {level}%', { level: Math.round((action.volume ?? 0) * 100) })
+  if (action.kind === 'midi') {
+    const channel = action.midiChannel ?? 1
+    const data1 = action.midiData1 ?? 0
+    const data2 = action.midiData2 ?? 0
+    if (action.midiMessage === 'noteOff') return t('Note off {note} · {velocity} · ch {channel}', { note: data1, velocity: data2, channel })
+    if (action.midiMessage === 'cc') return t('CC {cc} · {value} · ch {channel}', { cc: data1, value: data2, channel })
+    if (action.midiMessage === 'program') return t('Program {program} · ch {channel}', { program: data1, channel })
+    return t('Note {note} · {velocity} · ch {channel}', { note: data1, velocity: data2, channel })
+  }
+  if (action.kind === 'playCue') return t('Play cue')
+  if (action.kind === 'stopCue') return t('Stop cue')
+  if (action.kind === 'title') return action.titleText?.trim() || t('Title')
+  if (action.kind === 'blackout') return t('Blackout')
+  if (action.kind === 'webpage') return action.src || t('Web page')
+  return action.fileName || action.src || t(KIND_LABEL[action.kind] ?? action.kind)
+}
+
 function mediaLabel(action: CueAction | null): string | null {
   if (!action) return null
-  return actionSummary(action)
+  return localSummary(action)
 }
 
 const KIND_LABEL: Record<MediaKind, string> = {
@@ -92,23 +111,23 @@ const CUE_TARGET = '__cue__'
 const CUE_CONTROL_KINDS: readonly MediaKind[] = ['playCue', 'stopCue']
 
 function devicePill(kind: OutputKind, presence: OutputPresence | undefined): { text: string; tone: string } {
-  if (!presence || presence.arm === 'holding') return { text: 'Idle', tone: 'holding' }
-  if (presence.arm === 'armed') return { text: 'Ready', tone: 'armed' }
-  return { text: kind === 'osc' ? 'Set address' : 'Choose port', tone: 'loading' }
+  if (!presence || presence.arm === 'holding') return { text: t('Idle'), tone: 'holding' }
+  if (presence.arm === 'armed') return { text: t('Ready'), tone: 'armed' }
+  return { text: t(kind === 'osc' ? 'Set address' : 'Choose port'), tone: 'loading' }
 }
 
 function lookLabel(look: OutputLook | null): string {
-  if (!look) return 'Black'
+  if (!look) return t('Black')
   const parts = [mediaLabel(look.visual), mediaLabel(look.audio)].filter((part): part is string => !!part)
-  return parts.join(' + ') || 'Black'
+  return parts.join(' + ') || t('Black')
 }
 
 function presenceLabel(presence: OutputPresence): { text: string; tone: string } {
   const extra = presence.clients > 1 ? ` · ${presence.clients}` : ''
-  if (presence.clients === 0) return { text: 'Offline', tone: 'offline' }
-  if (presence.arm === 'armed') return { text: `Armed${extra}`, tone: 'armed' }
-  if (presence.arm === 'loading') return { text: `Loading${extra}`, tone: 'loading' }
-  return { text: `Holding${extra}`, tone: 'holding' }
+  if (presence.clients === 0) return { text: t('Offline'), tone: 'offline' }
+  if (presence.arm === 'armed') return { text: `${t('Armed')}${extra}`, tone: 'armed' }
+  if (presence.arm === 'loading') return { text: `${t('Loading')}${extra}`, tone: 'loading' }
+  return { text: `${t('Holding')}${extra}`, tone: 'holding' }
 }
 
 function formatSeconds(ms: number): string {
@@ -126,11 +145,11 @@ function formatRemain(ms: number): string {
 function followMark(cue: Cue, cues: Cue[]): string | null {
   const target = cue.loopToCueId ? cues.findIndex((item) => item.id === cue.loopToCueId) : -1
   const targetName = target >= 0 ? `${target + 1} ${cues[target].name}` : ''
-  if (cue.continue === 'follow') return targetName ? `Follow → ${targetName}` : 'Follow'
+  if (cue.continue === 'follow') return targetName ? t('Follow → {target}', { target: targetName }) : t('Follow')
   if (cue.continue !== 'auto') return null
   const after = formatSeconds(cue.autoAfterMs ?? 0)
-  if (!targetName) return `Auto ${after}`
-  return `Loop → ${targetName} · ${after}`
+  if (!targetName) return t('Auto {after}', { after })
+  return t('Loop → {target} · {after}', { target: targetName, after })
 }
 
 function childCues(cues: Cue[], cue: Cue): Cue[] {
@@ -143,9 +162,9 @@ function actionsOf(cues: Cue[], cue: Cue): CueAction[] {
 }
 
 function controlLabel(action: CueAction, cues: Cue[]): string {
-  const verb = action.kind === 'stopCue' ? 'Stop' : 'Play'
+  const verb = t(action.kind === 'stopCue' ? 'Stop' : 'Play')
   const target = action.targetCueId ? cues.find((item) => item.id === action.targetCueId) : undefined
-  if (!target) return `${verb} cue`
+  if (!target) return t(action.kind === 'stopCue' ? 'Stop cue' : 'Play cue')
   const number = cueNumbers(cues).get(target.id)
   return number ? `${verb} ${number} ${target.name}` : `${verb} ${target.name}`
 }
@@ -166,7 +185,7 @@ function warningsFor(cue: Cue, cues: Cue[], outputs: ShowFile['outputs'], midiPo
   if (cue.oscTrigger && cues.some((item) => item.id !== cue.id && item.oscTrigger === cue.oscTrigger)) {
     warnings.push('Another cue uses this OSC trigger')
   }
-  return warnings
+  return warnings.map(localizeWarning)
 }
 
 function sameCueOrder(cues: Cue[], next: Cue[]): boolean {
@@ -231,10 +250,10 @@ function confirmCueDelete(cues: Cue[], ids: string[]): boolean {
     const cue = targets[0]
     if (cue.role === 'group') {
       const kids = cues.filter((item) => item.parentId === cue.id).length
-      const detail = kids === 0 ? '' : kids === 1 ? ' The cue inside it is deleted too.' : ` The ${kids} cues inside it are deleted too.`
-      return window.confirm(`Delete group "${cue.name}"?${detail}`)
+      const detail = kids === 0 ? '' : kids === 1 ? t('The cue inside it is deleted too.') : t('The {count} cues inside it are deleted too.', { count: kids })
+      return window.confirm(t('Delete group "{name}"?{detail}', { name: cue.name, detail: detail ? ` ${detail}` : '' }))
     }
-    return window.confirm(`Delete cue "${cue.name}"?`)
+    return window.confirm(t('Delete cue "{name}"?', { name: cue.name }))
   }
   const selected = new Set(ids)
   let buried = 0
@@ -242,8 +261,8 @@ function confirmCueDelete(cues: Cue[], ids: string[]): boolean {
     if (cue.role !== 'group' || !selected.has(cue.id)) continue
     for (const child of cues) if (child.parentId === cue.id && !selected.has(child.id)) buried += 1
   }
-  const detail = buried ? ' Cues inside a selected group are deleted too.' : ''
-  return window.confirm(`Delete ${targets.length} cues?${detail}`)
+  const detail = buried ? t('Cues inside a selected group are deleted too.') : ''
+  return window.confirm(t('Delete {count} cues?{detail}', { count: targets.length, detail: detail ? ` ${detail}` : '' }))
 }
 
 async function errorText(response: Response, fallback: string): Promise<string> {
@@ -275,6 +294,7 @@ function normalizePage(value: string): string | null {
 }
 
 export function ControllerApp() {
+  useI18n()
   const sockRef = useRef<ShowSocket | null>(null)
   const knownCueIds = useRef<Set<string>>(new Set())
   const selectNew = useRef(false)
@@ -385,7 +405,7 @@ export function ControllerApp() {
   }, [error])
 
   useEffect(() => {
-    document.title = show ? `${show.name} · SyncLab` : 'SyncLab'
+    document.title = show ? `${show.name} · PLab` : 'PLab'
   }, [show?.name])
 
   useEffect(() => {
@@ -871,8 +891,8 @@ export function ControllerApp() {
 
   async function deleteProject() {
     if (!live?.activeProjectId || live.projects.length < 2) return
-    const name = show?.name || 'this project'
-    if (!window.confirm(`Delete "${name}"? Its cues and media are removed from this server.`)) return
+    const name = show?.name || t('this project')
+    if (!window.confirm(t('Delete "{name}"? Its cues and media are removed from this server.', { name }))) return
     const response = await apiFetch(`/api/projects/${encodeURIComponent(live.activeProjectId)}`, { method: 'DELETE' })
     if (!response.ok) setError(await errorText(response, 'Could not delete that project'))
   }
@@ -893,12 +913,12 @@ export function ControllerApp() {
 
   function removeOutput(outputId: string, name: string) {
     if (outputCueUses(show?.cues ?? [], outputId) > 0) return
-    if (!window.confirm(`Remove "${name}"?`)) return
+    if (!window.confirm(t('Remove "{name}"?', { name }))) return
     send({ type: 'removeOutput', outputId })
   }
 
   async function removeAsset(id: string, fileName: string) {
-    if (!window.confirm(`Remove "${fileName}" from the library?`)) return
+    if (!window.confirm(t('Remove "{name}" from the library?', { name: fileName }))) return
     const response = await apiFetch(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' })
     if (!response.ok) setError(await errorText(response, 'Could not remove that file'))
   }
@@ -936,13 +956,13 @@ export function ControllerApp() {
     }}>
       <header className="topbar">
         <div className="brand">
-          <span className="mark" aria-hidden="true" />
-          <span className="word">SyncLab</span>
+          <img className="mark" src="/favicon.svg" alt="" />
+          <span className="word">PLab</span>
           {show && (
             <TextCommit
               className="show-name"
               value={show.name}
-              ariaLabel="Show name"
+              ariaLabel={t('Show name')}
               disabled={!!show.locked}
               onCommit={(name) => send({ type: 'renameShow', name })}
             />
@@ -954,7 +974,7 @@ export function ControllerApp() {
               disabled={status !== 'open'}
               onClick={() => send({ type: 'setLocked', locked: !show.locked })}
             >
-              {show.locked ? 'Unlock' : 'Lock'}
+              {show.locked ? t('Unlock') : t('Lock')}
             </button>
           )}
           {show && (
@@ -962,28 +982,28 @@ export function ControllerApp() {
               <button
                 type="button"
                 className="text-btn"
-                title="Undo (Ctrl+Z)"
+                title={t('Undo (Ctrl+Z)')}
                 disabled={status !== 'open' || !!show.locked || !live?.canUndo}
                 onClick={() => send({ type: 'undo' })}
               >
-                Undo
+                {t('Undo')}
               </button>
               <button
                 type="button"
                 className="text-btn"
-                title="Redo (Ctrl+Y)"
+                title={t('Redo (Ctrl+Y)')}
                 disabled={status !== 'open' || !!show.locked || !live?.canRedo}
                 onClick={() => send({ type: 'redo' })}
               >
-                Redo
+                {t('Redo')}
               </button>
             </>
           )}
           {show && live && (
             <details className="project-menu" ref={projectMenuRef}>
-              <summary>Projects</summary>
+              <summary>{t('Projects')}</summary>
               <div className="project-panel">
-                <p className="project-hint">Each client keeps its own project. Opening one here leaves every other client on the project they already have.</p>
+                <p className="project-hint">{t('Each client keeps its own project. Opening one here leaves every other client on the project they already have.')}</p>
                 <div className="project-list">
                   {live.projects.map((project) => (
                     <button
@@ -1000,13 +1020,13 @@ export function ControllerApp() {
                   ))}
                 </div>
                 <button type="button" disabled={status !== 'open'} onClick={() => { closeProjects(); void createProject() }}>
-                  New project
+                  {t('New project')}
                 </button>
                 <button type="button" disabled={status !== 'open'} onClick={() => { closeProjects(); exportProject() }}>
-                  Export
+                  {t('Export')}
                 </button>
                 <label className="project-import">
-                  Import
+                  {t('Import')}
                   <input
                     type="file"
                     hidden
@@ -1021,40 +1041,43 @@ export function ControllerApp() {
                   />
                 </label>
                 <button type="button" className="danger" disabled={status !== 'open' || live.projects.length < 2} onClick={() => { closeProjects(); void deleteProject() }}>
-                  Delete project
+                  {t('Delete project')}
                 </button>
               </div>
             </details>
           )}
-          <button type="button" className="text-btn" onClick={() => setSettingsOpen(true)} title="Shortcuts, panels, logs">
-            Settings
+          <button type="button" className="text-btn" onClick={() => setSettingsOpen(true)} title={t('Shortcuts, panels, logs')}>
+            {t('Settings')}
           </button>
-          <a className="text-btn" href="/logs" target="_blank" rel="noreferrer" title="Open SyncLab logs">
-            Logs
+          <a className="text-btn" href="/logs" target="_blank" rel="noreferrer" title={t('Open PLab logs')}>
+            {t('Logs')}
+          </a>
+          <a className="text-btn" href="/readme" target="_blank" rel="noreferrer" title={t('Open the PLab guide')}>
+            {t('Readme')}
           </a>
           {!layout.cuesVisible && (
             <button type="button" className="text-btn" onClick={() => patchLayout({ cuesVisible: true })}>
-              Show cues
+              {t('Show cues')}
             </button>
           )}
           {!layout.inspectorVisible && (
             <button type="button" className="text-btn" onClick={() => patchLayout({ inspectorVisible: true })}>
-              Show settings
+              {t('Show settings')}
             </button>
           )}
           {!layout.outputsVisible && (
             <button type="button" className="text-btn" onClick={() => patchLayout({ outputsVisible: true })}>
-              Show outputs
+              {t('Show outputs')}
             </button>
           )}
         </div>
         <div className="presence">
-          {error && <span className="err">{error}</span>}
+          {error && <span className="err">{t(error)}</span>}
           <span className={status === 'open' ? 'dot on' : 'dot off'} />
-          <span className="conn-label">{status === 'open' ? 'Live' : status === 'closed' ? 'Reconnecting' : 'Connecting'}</span>
+          <span className="conn-label">{status === 'open' ? t('Live') : status === 'closed' ? t('Reconnecting') : t('Connecting')}</span>
           {live && (
-            <span className="who" title={live.oscListen > 0 ? '/synclab/go fires the standby cue. A cue number, id, or name on /synclab/cue fires that cue.' : 'The OSC listener is not bound.'}>
-              {live.oscListen > 0 ? `OSC ${live.oscListen}` : 'OSC off'}
+            <span className="who" title={live.oscListen > 0 ? t('/synclab/go fires the standby cue. A cue number, id, or name on /synclab/cue fires that cue.') : t('The OSC listener is not bound.')}>
+              {live.oscListen > 0 ? t('OSC {port}', { port: live.oscListen }) : t('OSC off')}
             </span>
           )}
           {live?.controllers.map((controller) => (
@@ -1065,7 +1088,7 @@ export function ControllerApp() {
           <TextCommit
             className="operator"
             value={operator}
-            ariaLabel="Your name"
+            ariaLabel={t('Your name')}
             onCommit={(name) => {
               const next = name.trim() || 'Operator'
               setOperator(next)
@@ -1073,6 +1096,7 @@ export function ControllerApp() {
               send({ type: 'rename', name: next })
             }}
           />
+          <LangSwitch />
         </div>
       </header>
 
@@ -1080,10 +1104,10 @@ export function ControllerApp() {
         {layout.cuesVisible && (
         <aside className="cues">
           <div className="panel-head">
-            <h2>Cues{picked.size > 1 ? ` · ${picked.size}` : ''}</h2>
+            <h2>{t('Cues')}{picked.size > 1 ? ` · ${picked.size}` : ''}</h2>
             <div className="head-actions">
-              <button type="button" className="text-btn" title="Hide cue list" onClick={() => patchLayout({ cuesVisible: false })}>
-                Hide
+              <button type="button" className="text-btn" title={t('Hide cue list')} onClick={() => patchLayout({ cuesVisible: false })}>
+                {t('Hide')}
               </button>
               <button
                 type="button"
@@ -1095,22 +1119,22 @@ export function ControllerApp() {
                   send({ type: 'addCue' })
                 }}
               >
-                Add cue
+                {t('Add cue')}
               </button>
             </div>
           </div>
           <div className="cue-tools">
-            <button type="button" className="text-btn" disabled={!canGroup} title="Put the selected cues in a group. GO fires them together. Play runs them in order, and each cue keeps its own After this cue." onClick={groupSelected}>
-              Group
+            <button type="button" className="text-btn" disabled={!canGroup} title={t('Put the selected cues in a group. GO fires them together. Play runs them in order, and each cue keeps its own After this cue.')} onClick={groupSelected}>
+              {t('Group')}
             </button>
-            <button type="button" className="text-btn" disabled={!canUngroup} title="Take the selected cues out of their group." onClick={ungroupSelected}>
-              Ungroup
+            <button type="button" className="text-btn" disabled={!canUngroup} title={t('Take the selected cues out of their group.')} onClick={ungroupSelected}>
+              {t('Ungroup')}
             </button>
-            <button type="button" className="text-btn" disabled={picked.size === 0} title="Copy the selected cues" onClick={copyCues}>
-              Copy
+            <button type="button" className="text-btn" disabled={picked.size === 0} title={t('Copy the selected cues')} onClick={copyCues}>
+              {t('Copy')}
             </button>
-            <button type="button" className="text-btn" disabled={!clipboard?.length || !!show?.locked} title="Paste after the selection" onClick={pasteCues}>
-              Paste
+            <button type="button" className="text-btn" disabled={!clipboard?.length || !!show?.locked} title={t('Paste after the selection')} onClick={pasteCues}>
+              {t('Paste')}
             </button>
           </div>
           <div className="cue-scroll">
@@ -1126,10 +1150,10 @@ export function ControllerApp() {
               const childRun = cue.parentId ? live?.groupRuns?.find((item) => item.groupId === cue.parentId) : undefined
               const waiting = cuePending(live, cue.id)
               const remain = waiting && !waiting.followCueId ? waiting.goAt - (now + skew) : null
-              const followWait = waiting?.followCueId ? 'when media ends' : ''
-              const manualNext = childRun && !childRun.pending && childRun.nextCueId === cue.id ? 'next in group' : ''
-              const groupLine = cue.role === 'group' ? `${kids.length} ${kids.length === 1 ? 'cue' : 'cues'}` : ''
-              const runningLine = run ? 'Playing' : ''
+              const followWait = waiting?.followCueId ? t('when media ends') : ''
+              const manualNext = childRun && !childRun.pending && childRun.nextCueId === cue.id ? t('next in group') : ''
+              const groupLine = cue.role === 'group' ? t(kids.length === 1 ? '{count} cue' : '{count} cues', { count: kids.length }) : ''
+              const runningLine = run ? t('Playing') : ''
               const childPlaying = cue.role === 'group' && kids.some((kid) => cueIsPlaying(kid.id, live?.looks))
               const showStop = isPlaying || !!run || childPlaying
               const moveIds = picked.has(cue.id) && picked.size > 1 ? [...picked] : [cue.id]
@@ -1175,8 +1199,8 @@ export function ControllerApp() {
                       type="button"
                       className="cue-grip"
                       draggable={!show?.locked}
-                      aria-label="Drag to reorder"
-                      title="Drag to reorder"
+                      aria-label={t('Drag to reorder')}
+                      title={t('Drag to reorder')}
                       disabled={!!show?.locked}
                       onDragStart={(event) => onCueDragStart(event, cue.id)}
                       onDragEnd={clearDrag}
@@ -1188,7 +1212,7 @@ export function ControllerApp() {
                         type="button"
                         className="twist"
                         aria-expanded={!cue.collapsed}
-                        aria-label={cue.collapsed ? 'Expand group' : 'Collapse group'}
+                        aria-label={cue.collapsed ? t('Expand group') : t('Collapse group')}
                         onClick={() => send({ type: 'updateCue', cueId: cue.id, collapsed: !cue.collapsed })}
                       >
                         {cue.collapsed ? '▸' : '▾'}
@@ -1198,7 +1222,7 @@ export function ControllerApp() {
                         type="button"
                         className="twist"
                         aria-expanded={actionsOpen}
-                        aria-label={actionsOpen ? 'Hide actions' : 'Show actions'}
+                        aria-label={actionsOpen ? t('Hide actions') : t('Show actions')}
                         onClick={() =>
                           setOpenActions((current) => {
                             const next = new Set(current)
@@ -1221,7 +1245,7 @@ export function ControllerApp() {
                         {cue.oscTrigger && <span className="cue-follow">{cue.oscTrigger}</span>}
                         {(mark || groupLine || runningLine || manualNext || remain !== null || followWait) && (
                           <span className="cue-follow">
-                            {[mark, groupLine, runningLine, manualNext, remain !== null ? `in ${formatRemain(remain)}` : followWait]
+                            {[mark, groupLine, runningLine, manualNext, remain !== null ? t('in {time}', { time: formatRemain(remain) }) : followWait]
                               .filter(Boolean)
                               .join(' · ')}
                           </span>
@@ -1233,20 +1257,20 @@ export function ControllerApp() {
                         </span>
                       )}
                       {isOsc && <span className="osc-hit">OSC</span>}
-                      {isStandby && <span className="stby">STBY</span>}
-                      {justPlayed && <span className="played-hit">Played</span>}
+                      {isStandby && <span className="stby">{t('STBY')}</span>}
+                      {justPlayed && <span className="played-hit">{t('Played')}</span>}
                       {justGo && <span className="played-hit">GO</span>}
                     </button>
                     <button
                       type="button"
                       className={`cue-play${justPlayed ? ' is-ack' : ''}`}
-                      aria-label={justPlayed ? `Played ${cue.name}` : `Play ${cue.name}`}
+                      aria-label={justPlayed ? t('Played {name}', { name: cue.name }) : t('Play {name}', { name: cue.name })}
                       title={
                         justPlayed
-                          ? 'Played. Standby stays.'
+                          ? t('Played. Standby stays.')
                           : cue.role === 'group'
-                            ? 'Play this group. Cues run in order and each one uses its own After this cue. Other groups keep playing. Standby stays.'
-                            : 'Play this cue. Standby stays, and the following cue does not run.'
+                            ? t('Play this group. Cues run in order and each one uses its own After this cue. Other groups keep playing. Standby stays.')
+                            : t('Play this cue. Standby stays, and the following cue does not run.')
                       }
                       disabled={status !== 'open'}
                       onClick={() => {
@@ -1260,11 +1284,11 @@ export function ControllerApp() {
                       <button
                         type="button"
                         className="cue-stop"
-                        aria-label={`Stop ${cue.name}`}
+                        aria-label={t('Stop {name}', { name: cue.name })}
                         title={
                           cue.role === 'group'
-                            ? 'Stop this group and cancel its After this cue chain. Other groups keep playing. Standby stays.'
-                            : 'Stop this cue. Standby stays, and the following cue does not run.'
+                            ? t('Stop this group and cancel its After this cue chain. Other groups keep playing. Standby stays.')
+                            : t('Stop this cue. Standby stays, and the following cue does not run.')
                         }
                         disabled={status !== 'open'}
                         onClick={() => send({ type: 'stopCue', cueId: cue.id })}
@@ -1275,7 +1299,7 @@ export function ControllerApp() {
                     <div className="nudge">
                       <button
                         type="button"
-                        aria-label="Move cue up"
+                        aria-label={t('Move cue up')}
                         disabled={!show || !!show.locked || sameCueOrder(show.cues, moveCueIds(show.cues, moveIds, 'up'))}
                         onClick={() => send({ type: 'moveCues', cueIds: moveIds, direction: 'up' })}
                       >
@@ -1283,7 +1307,7 @@ export function ControllerApp() {
                       </button>
                       <button
                         type="button"
-                        aria-label="Move cue down"
+                        aria-label={t('Move cue down')}
                         disabled={!show || !!show.locked || sameCueOrder(show.cues, moveCueIds(show.cues, moveIds, 'down'))}
                         onClick={() => send({ type: 'moveCues', cueIds: moveIds, direction: 'down' })}
                       >
@@ -1295,7 +1319,7 @@ export function ControllerApp() {
                     <ul className="cue-action-list">
                       {cue.actions.map((action) => (
                         <li key={action.id}>
-                          {isCueControl(action.kind) ? controlLabel(action, show?.cues ?? []) : `${nameOf(action.outputId)} · ${actionSummary(action)}`}
+                          {isCueControl(action.kind) ? controlLabel(action, show?.cues ?? []) : `${nameOf(action.outputId)} · ${localSummary(action)}`}
                         </li>
                       ))}
                     </ul>
@@ -1303,14 +1327,14 @@ export function ControllerApp() {
                 </div>
               )
             })}
-            {show && show.cues.length === 0 && <p className="empty">No cues yet.</p>}
+            {show && show.cues.length === 0 && <p className="empty">{t('No cues yet.')}</p>}
           </div>
         </aside>
         )}
 
         {layout.cuesVisible && layout.inspectorVisible && (
           <PanelResize
-            ariaLabel="Resize cue list"
+            ariaLabel={t('Resize cue list')}
             onDrag={(delta) => patchLayout({ cuesWidth: clampPanelWidth(layoutRef.current.cuesWidth + delta) })}
           />
         )}
@@ -1343,9 +1367,9 @@ export function ControllerApp() {
               onRemove={(actionId) => {
                 const action = selected.actions.find((item) => item.id === actionId)
                 const outputName = show.outputs.find((output) => output.id === action?.outputId)?.name
-                const label = !action ? 'this action' : isCueControl(action.kind) ? controlLabel(action, show.cues) : actionSummary(action)
-                const where = action && !isCueControl(action.kind) && outputName ? ` on ${outputName}` : ''
-                if (!window.confirm(`Remove ${label}${where} from "${selected.name}"?`)) return
+                const label = !action ? t('this action') : isCueControl(action.kind) ? controlLabel(action, show.cues) : localSummary(action)
+                const where = action && !isCueControl(action.kind) && outputName ? t(' on {output}', { output: outputName }) : ''
+                if (!window.confirm(t('Remove {label}{where} from "{name}"?', { label, where, name: selected.name }))) return
                 send({ type: 'removeAction', cueId: selected.id, actionId })
               }}
               onUpload={(actionId, file) => void upload(selected.id, actionId, file)}
@@ -1354,12 +1378,12 @@ export function ControllerApp() {
           ) : (
             <>
               <div className="panel-head">
-                <h2>Cue</h2>
-                <button type="button" className="text-btn" title="Hide cue settings" onClick={() => patchLayout({ inspectorVisible: false })}>
-                  Hide
+                <h2>{t('Cue')}</h2>
+                <button type="button" className="text-btn" title={t('Hide cue settings')} onClick={() => patchLayout({ inspectorVisible: false })}>
+                  {t('Hide')}
                 </button>
               </div>
-              <p className="empty">Select a cue, or add one.</p>
+              <p className="empty">{t('Select a cue, or add one.')}</p>
             </>
           )}
         </main>
@@ -1367,7 +1391,7 @@ export function ControllerApp() {
 
         {(layout.inspectorVisible || layout.cuesVisible) && layout.outputsVisible && (
           <PanelResize
-            ariaLabel="Resize outputs"
+            ariaLabel={t('Resize outputs')}
             onDrag={(delta) => {
               if (layoutRef.current.inspectorVisible) {
                 patchLayout({ outputsWidth: clampPanelWidth(layoutRef.current.outputsWidth - delta) })
@@ -1381,9 +1405,9 @@ export function ControllerApp() {
         {layout.outputsVisible && (
         <aside className="outputs">
           <div className="panel-head">
-            <h2>Outputs</h2>
-            <button type="button" className="text-btn" title="Hide outputs" onClick={() => patchLayout({ outputsVisible: false })}>
-              Hide
+            <h2>{t('Outputs')}</h2>
+            <button type="button" className="text-btn" title={t('Hide outputs')} onClick={() => patchLayout({ outputsVisible: false })}>
+              {t('Hide')}
             </button>
           </div>
           <div className="output-scroll">
@@ -1399,7 +1423,7 @@ export function ControllerApp() {
             {show?.outputs.map((output) => {
               const kind = outputKindOf(output)
               const presence = live?.outputs.find((item) => item.outputId === output.id)
-              const pill = kind === 'screen' ? (presence ? presenceLabel(presence) : { text: 'Offline', tone: 'offline' }) : devicePill(kind, presence)
+              const pill = kind === 'screen' ? (presence ? presenceLabel(presence) : { text: t('Offline'), tone: 'offline' }) : devicePill(kind, presence)
               const projectQuery = live && live.houseProjectId && live.activeProjectId !== live.houseProjectId
                 ? `?project=${encodeURIComponent(live.activeProjectId)}`
                 : ''
@@ -1408,7 +1432,7 @@ export function ControllerApp() {
               const shareUrl = shareHost
                 ? `${location.protocol}//${shareHost}${location.port ? `:${location.port}` : ''}/out/${encodeURIComponent(output.id)}${projectQuery}`
                 : ''
-              const now = kind === 'screen' ? lookLabel(live?.looks[output.id] ?? null) : live?.sent?.[output.id] || 'Idle'
+              const now = kind === 'screen' ? lookLabel(live?.looks[output.id] ?? null) : live?.sent?.[output.id] || t('Idle')
               const cueUses = outputCueUses(show.cues, output.id)
               return (
                 <article key={output.id} className="output-card">
@@ -1416,18 +1440,18 @@ export function ControllerApp() {
                     <TextCommit
                       className="output-name"
                       value={output.name}
-                      ariaLabel={`${output.name} name`}
+                      ariaLabel={t('{name} name', { name: output.name })}
                       disabled={!!show.locked}
                       onCommit={(name) => send({ type: 'renameOutput', outputId: output.id, name })}
                     />
                     <span className={`pill ${pill.tone}`}>{pill.text}</span>
                   </div>
                   {kind !== 'screen' && <p className="kind-tag">{kind === 'osc' ? 'OSC' : 'MIDI'}</p>}
-                  <p className="now">Now: {now}</p>
+                  <p className="now">{t('Now: {text}', { text: now })}</p>
                   {kind === 'osc' && (
                     <>
                       <label className="field">
-                        <FieldLabel tip="The computer that receives this output's OSC messages.">Host</FieldLabel>
+                        <FieldLabel tip={t('The computer that receives this output\'s OSC messages.')}>{t('Host')}</FieldLabel>
                         <HostField
                           value={output.host ?? '127.0.0.1'}
                           disabled={!!show.locked}
@@ -1436,12 +1460,12 @@ export function ControllerApp() {
                         />
                       </label>
                       <label className="field">
-                        <FieldLabel tip="The UDP port on that computer.">Port</FieldLabel>
+                        <FieldLabel tip={t('The UDP port on that computer.')}>{t('Port')}</FieldLabel>
                         <IntField
                           value={output.port ?? 8000}
                           min={1}
                           max={65535}
-                          ariaLabel={`${output.name} port`}
+                          ariaLabel={t('{name} port', { name: output.name })}
                           disabled={!!show.locked}
                           onCommit={(port) => send({ type: 'updateOutput', outputId: output.id, port })}
                         />
@@ -1450,16 +1474,16 @@ export function ControllerApp() {
                   )}
                   {kind === 'midi' && (
                     <label className="field">
-                      <FieldLabel tip="The MIDI device on the show server that this output sends to when a cue fires.">Port on this server</FieldLabel>
+                      <FieldLabel tip={t('The MIDI device on the show server that this output sends to when a cue fires.')}>{t('Port on this server')}</FieldLabel>
                       <select
-                        aria-label={`${output.name} MIDI port`}
+                        aria-label={t('{name} MIDI port', { name: output.name })}
                         value={output.midiPort ?? ''}
                         disabled={!!show.locked}
                         onChange={(event) => send({ type: 'updateOutput', outputId: output.id, midiPort: event.target.value })}
                       >
-                        <option value="">Select a port</option>
+                        <option value="">{t('Select a port')}</option>
                         {output.midiPort && !(live?.midiPorts ?? []).includes(output.midiPort) && (
-                          <option value={output.midiPort}>{output.midiPort} (missing)</option>
+                          <option value={output.midiPort}>{t('{port} (missing)', { port: output.midiPort })}</option>
                         )}
                         {(live?.midiPorts ?? []).map((port) => (
                           <option key={port} value={port}>
@@ -1467,26 +1491,26 @@ export function ControllerApp() {
                           </option>
                         ))}
                       </select>
-                      {(live?.midiPorts.length ?? 0) === 0 && <span className="hint">No MIDI ports found on the show server.</span>}
+                      {(live?.midiPorts.length ?? 0) === 0 && <span className="hint">{t('No MIDI ports found on the show server.')}</span>}
                     </label>
                   )}
                   {kind === 'screen' && (
                     <>
                       <div className="out-links">
                         <a href={localUrl} target="_blank" rel="noreferrer">
-                          Open
+                          {t('Open')}
                         </a>
                         <button
                           type="button"
                           className="text-btn danger"
                           disabled={!!show.locked || cueUses > 0}
-                          title={cueUses > 0 ? 'This output is still used. Take it off those cues first.' : 'Remove this output'}
+                          title={cueUses > 0 ? t('This output is still used. Take it off those cues first.') : t('Remove this output')}
                           onClick={() => removeOutput(output.id, output.name)}
                         >
-                          Remove
+                          {t('Remove')}
                         </button>
                       </div>
-                      <input className="lan-url" readOnly value={shareUrl && shareUrl !== localUrl ? shareUrl : localUrl} onFocus={(event) => event.target.select()} aria-label={`${output.name} address`} />
+                      <input className="lan-url" readOnly value={shareUrl && shareUrl !== localUrl ? shareUrl : localUrl} onFocus={(event) => event.target.select()} aria-label={t('{name} address', { name: output.name })} />
                     </>
                   )}
                   {kind !== 'screen' && (
@@ -1495,10 +1519,10 @@ export function ControllerApp() {
                         type="button"
                         className="text-btn danger"
                         disabled={!!show.locked || cueUses > 0}
-                        title={cueUses > 0 ? 'This output is still used. Take it off those cues first.' : 'Remove this output'}
+                        title={cueUses > 0 ? t('This output is still used. Take it off those cues first.') : t('Remove this output')}
                         onClick={() => removeOutput(output.id, output.name)}
                       >
-                        Remove
+                        {t('Remove')}
                       </button>
                     </div>
                   )}
@@ -1518,29 +1542,29 @@ export function ControllerApp() {
               <input
                 value={outputDraft}
                 onChange={(event) => setOutputDraft(event.target.value)}
-                placeholder="New output name"
-                aria-label="New output name"
+                placeholder={t('New output name')}
+                aria-label={t('New output name')}
                 disabled={!!show?.locked}
               />
-              <select aria-label="New output kind" value={outputKind} disabled={!!show?.locked} onChange={(event) => setOutputKind(event.target.value as OutputKind)}>
-                <option value="screen">Screen</option>
+              <select aria-label={t('New output kind')} value={outputKind} disabled={!!show?.locked} onChange={(event) => setOutputKind(event.target.value as OutputKind)}>
+                <option value="screen">{t('Screen')}</option>
                 <option value="osc">OSC</option>
                 <option value="midi">MIDI</option>
               </select>
               <button type="submit" disabled={!!show?.locked}>
-                Add
+                {t('Add')}
               </button>
             </form>
             {layout.libraryVisible ? (
               <section className="library-block">
                 <div className="library-head">
-                  <h2>Library</h2>
+                  <h2>{t('Library')}</h2>
                   <div className="head-actions">
-                    <button type="button" className="text-btn" title="Hide media library" onClick={() => patchLayout({ libraryVisible: false })}>
-                      Hide
+                    <button type="button" className="text-btn" title={t('Hide media library')} onClick={() => patchLayout({ libraryVisible: false })}>
+                      {t('Hide')}
                     </button>
                     <label className={`text-btn${show?.locked || uploadingId === 'library' ? ' is-disabled' : ''}`}>
-                      {uploadingId === 'library' ? 'Uploading…' : 'Add'}
+                      {uploadingId === 'library' ? t('Uploading…') : t('Add')}
                       <input
                         type="file"
                         hidden
@@ -1555,7 +1579,7 @@ export function ControllerApp() {
                     </label>
                   </div>
                 </div>
-                {(show?.library.length ?? 0) === 0 && <p className="empty">No media yet. Add a file here, then reuse it from any cue.</p>}
+                {(show?.library.length ?? 0) === 0 && <p className="empty">{t('No media yet. Add a file here, then reuse it from any cue.')}</p>}
                 <ul className="library-list">
                   {(show?.library ?? []).map((asset) => {
                     const used = mediaUses(show?.cues ?? [], live?.looks, asset.src)
@@ -1564,23 +1588,23 @@ export function ControllerApp() {
                         {asset.kind === 'image' ? (
                           <img className="library-thumb" src={asset.src} alt="" />
                         ) : (
-                          <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? 'Vid' : 'Aud'}</span>
+                          <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? t('Vid') : t('Aud')}</span>
                         )}
                         <span className="library-meta">
                           <span className="library-name" title={asset.fileName}>{asset.fileName}</span>
                           <span className="library-kind">
-                            {asset.kind} · {formatBytes(asset.bytes)}
-                            {used > 0 ? ` · ${used} in use` : ''}
+                            {t(KIND_LABEL[asset.kind] ?? asset.kind)} · {formatBytes(asset.bytes)}
+                            {used > 0 ? ` · ${t('{count} in use', { count: used })}` : ''}
                           </span>
                         </span>
                         <button
                           type="button"
                           className="text-btn danger"
                           disabled={!!show?.locked || used > 0}
-                          title={used > 0 ? 'This file is still used. Take it off those cues first.' : 'Remove from the library'}
+                          title={used > 0 ? t('This file is still used. Take it off those cues first.') : t('Remove from the library')}
                           onClick={() => void removeAsset(asset.id, asset.fileName)}
                         >
-                          Remove
+                          {t('Remove')}
                         </button>
                       </li>
                     )
@@ -1589,7 +1613,7 @@ export function ControllerApp() {
               </section>
             ) : (
               <button type="button" className="text-btn library-restore" onClick={() => patchLayout({ libraryVisible: true })}>
-                Show library
+                {t('Show library')}
               </button>
             )}
           </div>
@@ -1645,28 +1669,34 @@ export function ControllerApp() {
         </button>
         <div className="transport-meta">
           <p>
-            Standby: <strong>{standby?.name ?? 'none'}</strong>
+            {t('Standby:')} <strong>{standby?.name ?? t('none')}</strong>
           </p>
           {cueAck && (
             <p className="played-line" role="status">
-              {cueAck.kind === 'go' ? 'GO' : 'Played'}: <strong>{show?.cues.find((cue) => cue.id === cueAck.cueId)?.name ?? 'cue'}</strong>
+              {t('{kind}: {name}', { kind: cueAck.kind === 'go' ? 'GO' : t('Played'), name: show?.cues.find((cue) => cue.id === cueAck.cueId)?.name ?? t('cue') })}
             </p>
           )}
-          {loadingNames.length > 0 && <p className="warn-line">Loading: {loadingNames.join(', ')}</p>}
-          {setupNames.length > 0 && <p className="warn-line">Not ready: {setupNames.join(', ')}</p>}
-          {offlineNames.length > 0 && <p className="muted-line">Offline: {offlineNames.join(', ')}</p>}
+          {loadingNames.length > 0 && <p className="warn-line">{t('Loading: {names}', { names: loadingNames.join(', ') })}</p>}
+          {setupNames.length > 0 && <p className="warn-line">{t('Not ready: {names}', { names: setupNames.join(', ') })}</p>}
+          {offlineNames.length > 0 && <p className="muted-line">{t('Offline: {names}', { names: offlineNames.join(', ') })}</p>}
           {standby && show && warningsFor(standby, show.cues, show.outputs, live?.midiPorts ?? []).length > 0 && (
             <p className="warn-line">{warningsFor(standby, show.cues, show.outputs, live?.midiPorts ?? []).join(' · ')}</p>
           )}
-          {fadingUntil !== null && fadingUntil > now + skew && <p className="warn-line">Fading out</p>}
+          {fadingUntil !== null && fadingUntil > now + skew && <p className="warn-line">{t('Fading out')}</p>}
           <p className="muted-line">
-            {formatBinding(shortcuts.go)} select, again GO · {formatBinding(shortcuts.selectUp)}/{formatBinding(shortcuts.selectDown)} move ·{' '}
-            {formatBinding(shortcuts.standby)} standby · {formatBinding(shortcuts.playCue)} play · {formatBinding(shortcuts.fadeStop)} fade · rev{' '}
-            {live?.revision ?? 0}
+            {t('{go} select, again GO · {up}/{down} move · {standby} standby · {play} play · {fade} fade · rev {rev}', {
+              go: formatBinding(shortcuts.go),
+              up: formatBinding(shortcuts.selectUp),
+              down: formatBinding(shortcuts.selectDown),
+              standby: formatBinding(shortcuts.standby),
+              play: formatBinding(shortcuts.playCue),
+              fade: formatBinding(shortcuts.fadeStop),
+              rev: live?.revision ?? 0,
+            })}
           </p>
         </div>
         <button type="button" className="panic" disabled={status !== 'open'} onClick={() => send({ type: 'panic' })}>
-          Panic
+          {t('Panic')}
         </button>
       </footer>
 
@@ -1689,7 +1719,7 @@ function PanelResize({ ariaLabel, onDrag }: { ariaLabel: string; onDrag: (deltaX
       className="panel-resize"
       role="separator"
       aria-orientation="vertical"
-      aria-label={ariaLabel}
+      aria-label={t(ariaLabel)}
       onPointerDown={(event) => {
         event.preventDefault()
         const target = event.currentTarget
@@ -1793,47 +1823,47 @@ function CuePropsMenu({
   }
 
   return (
-    <div ref={ref} className="cue-props-menu" role="dialog" aria-label="Cue properties" style={{ left: x, top: y }}>
+    <div ref={ref} className="cue-props-menu" role="dialog" aria-label={t('Cue properties')} style={{ left: x, top: y }}>
       <div className="cue-props-head">
-        <strong>{isGroupCue ? 'Group' : 'Cue'} properties</strong>
-        <button type="button" className="text-btn" onClick={onClose} aria-label="Close">
-          Close
+        <strong>{isGroupCue ? t('Group properties') : t('Cue properties')}</strong>
+        <button type="button" className="text-btn" onClick={onClose} aria-label={t('Close')}>
+          {t('Close')}
         </button>
       </div>
       <fieldset className="cue-props-fields plain-set" disabled={locked}>
         <label className="field">
-          <span className="field-name">Name</span>
-          <TextCommit value={cue.name} ariaLabel="Cue name" onCommit={onRename} />
+          <span className="field-name">{t('Name')}</span>
+          <TextCommit value={cue.name} ariaLabel={t('Cue name')} onCommit={onRename} />
         </label>
         <label className="field">
-          <span className="field-name">Note</span>
+          <span className="field-name">{t('Note')}</span>
           <NoteField value={cue.note ?? ''} onCommit={(note) => onUpdate({ note })} />
         </label>
         <label className="field">
-          <span className="field-name">Pre-wait</span>
-          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
+          <span className="field-name">{t('Pre-wait')}</span>
+          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel={t('Pre-wait')} onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
         </label>
         <div className="field">
-          <span className="field-name">After this cue</span>
-          <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
-            <option value="wait">Wait for GO</option>
-            <option value="auto">Auto next</option>
-            {!isGroupCue && <option value="follow">When media ends</option>}
-            {isGroupCue && mode === 'follow' && <option value="follow">When media ends</option>}
-            <option value="loop">Loop to cue</option>
+          <span className="field-name">{t('After this cue')}</span>
+          <select aria-label={t('After this cue')} value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
+            <option value="wait">{t('Wait for GO')}</option>
+            <option value="auto">{t('Auto next')}</option>
+            {!isGroupCue && <option value="follow">{t('When media ends')}</option>}
+            {isGroupCue && mode === 'follow' && <option value="follow">{t('When media ends')}</option>}
+            <option value="loop">{t('Loop to cue')}</option>
           </select>
         </div>
         {(mode === 'auto' || mode === 'loop') && (
           <label className="field">
-            <span className="field-name">After</span>
+            <span className="field-name">{t('After')}</span>
             <SecondsField ms={cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS} onCommit={(autoAfterMs) => onUpdate({ autoAfterMs })} />
           </label>
         )}
         {mode === 'loop' && (
           <div className="field">
-            <span className="field-name">Loop to</span>
+            <span className="field-name">{t('Loop to')}</span>
             <select
-              aria-label="Loop to cue"
+              aria-label={t('Loop to cue')}
               value={cues.some((item) => item.id === cue.loopToCueId) ? cue.loopToCueId : cue.id}
               onChange={(event) => onUpdate({ loopToCueId: event.target.value })}
             >
@@ -1848,22 +1878,22 @@ function CuePropsMenu({
       </fieldset>
       <div className="cue-props-actions">
         <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
-          Set standby
+          {t('Set standby')}
         </button>
         <button type="button" className="text-btn" disabled={!canGroup} onClick={onGroup}>
-          Group
+          {t('Group')}
         </button>
         <button type="button" className="text-btn" disabled={!canUngroup} onClick={onUngroup}>
-          Ungroup
+          {t('Ungroup')}
         </button>
         <button type="button" className="text-btn" onClick={onCopy}>
-          Copy
+          {t('Copy')}
         </button>
         <button type="button" className="text-btn" disabled={!canPaste} onClick={onPaste}>
-          Paste
+          {t('Paste')}
         </button>
         <button type="button" className="text-btn danger" disabled={locked} onClick={onDelete}>
-          {selectedCount > 1 ? `Delete ${selectedCount}` : isGroupCue ? 'Delete group' : 'Delete cue'}
+          {selectedCount > 1 ? t('Delete {count}', { count: selectedCount }) : isGroupCue ? t('Delete group') : t('Delete cue')}
         </button>
       </div>
     </div>
@@ -1962,23 +1992,23 @@ function CueInspector({
   return (
     <div className="inspector-body">
       <div className="panel-head">
-        <h2>{isGroupCue ? 'Group' : 'Cue'}</h2>
+        <h2>{isGroupCue ? t('Group') : t('Cue')}</h2>
         <div className="head-actions">
           {onHide && (
-            <button type="button" className="text-btn" title="Hide cue settings" onClick={onHide}>
-              Hide
+            <button type="button" className="text-btn" title={t('Hide cue settings')} onClick={onHide}>
+              {t('Hide')}
             </button>
           )}
           <button type="button" className="text-btn" disabled={isStandby} onClick={onStandby}>
-            Set standby
+            {t('Set standby')}
           </button>
           {isGroupCue && (
             <button type="button" className="text-btn" disabled={locked} onClick={onUngroup}>
-              Ungroup
+              {t('Ungroup')}
             </button>
           )}
           <button type="button" className="text-btn danger" disabled={locked} onClick={onDelete}>
-            {selectedCount > 1 ? `Delete ${selectedCount}` : isGroupCue ? 'Delete group' : 'Delete cue'}
+            {selectedCount > 1 ? t('Delete {count}', { count: selectedCount }) : isGroupCue ? t('Delete group') : t('Delete cue')}
           </button>
         </div>
       </div>
@@ -1993,20 +2023,20 @@ function CueInspector({
           </div>
         )}
         <label className="field">
-          <FieldLabel tip="The name shown in the cue list. GO does not read it.">Name</FieldLabel>
-          <TextCommit value={cue.name} ariaLabel="Cue name" onCommit={onRename} />
+          <FieldLabel tip={t('The name shown in the cue list. GO does not read it.')}>{t('Name')}</FieldLabel>
+          <TextCommit value={cue.name} ariaLabel={t('Cue name')} onCommit={onRename} />
         </label>
         <label className="field">
-          <FieldLabel tip="A reminder under the cue name. GO ignores it.">Note</FieldLabel>
+          <FieldLabel tip={t('A reminder under the cue name. GO ignores it.')}>{t('Note')}</FieldLabel>
           <NoteField value={cue.note ?? ''} onCommit={(note) => onUpdate({ note })} />
         </label>
         <label className="field">
-          <FieldLabel tip="GO is accepted at once. This cue's actions start after this many seconds.">Pre-wait</FieldLabel>
-          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel="Pre-wait" onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
+          <FieldLabel tip={t('GO is accepted at once. This cue\'s actions start after this many seconds.')}>{t('Pre-wait')}</FieldLabel>
+          <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel={t('Pre-wait')} onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
         </label>
         <label className="field">
-          <FieldLabel tip="A message to this address fires this cue, even when another cue is on standby. Standby stays where it is unless Change standby is checked. The show server is the listener. /synclab/go still fires standby.">
-            OSC trigger
+          <FieldLabel tip={t('A message to this address fires this cue, even when another cue is on standby. Standby stays where it is unless Change standby is checked. The show server is the listener. /synclab/go still fires standby.')}>
+            {t('OSC trigger')}
           </FieldLabel>
           <AddressField
             allowEmpty
@@ -2024,42 +2054,42 @@ function CueInspector({
           <input
             type="checkbox"
             checked={cue.oscTriggerStandby === true}
-            aria-label="Change standby"
+            aria-label={t('Change standby')}
             onChange={(event) => onUpdate({ oscTriggerStandby: event.target.checked })}
           />
-          <FieldLabel tip="When this address arrives, standby moves onto this cue and it fires, then standby moves on. Leave this off to fire the cue and keep the current standby.">
-            Change standby
+          <FieldLabel tip={t('When this address arrives, standby moves onto this cue and it fires, then standby moves on. Leave this off to fire the cue and keep the current standby.')}>
+            {t('Change standby')}
           </FieldLabel>
         </label>
         <div className="field">
           <FieldLabel
             tip={
               cue.parentId
-                ? 'Used when you Play this cue\'s group. Wait holds for the next Play. Auto and When media ends start the next cue in the group. Other groups keep their own place.'
-                : 'What happens after this cue fires with GO: wait for the next GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick. Play fires this cue only.'
+                ? t('Used when you Play this cue\'s group. Wait holds for the next Play. Auto and When media ends start the next cue in the group. Other groups keep their own place.')
+                : t('What happens after this cue fires with GO: wait for the next GO, start the next cue on a timer, start it when the media ends, or jump to a cue you pick. Play fires this cue only.')
             }
           >
-            After this cue
+            {t('After this cue')}
           </FieldLabel>
-          <select aria-label="After this cue" value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
-            <option value="wait">Wait for GO</option>
-            <option value="auto">Auto next</option>
-            {!isGroupCue && <option value="follow">When media ends</option>}
-            {isGroupCue && mode === 'follow' && <option value="follow">When media ends</option>}
-            <option value="loop">Loop to cue</option>
+          <select aria-label={t('After this cue')} value={mode} onChange={(event) => setMode(event.target.value as 'wait' | 'auto' | 'follow' | 'loop')}>
+            <option value="wait">{t('Wait for GO')}</option>
+            <option value="auto">{t('Auto next')}</option>
+            {!isGroupCue && <option value="follow">{t('When media ends')}</option>}
+            {isGroupCue && mode === 'follow' && <option value="follow">{t('When media ends')}</option>}
+            <option value="loop">{t('Loop to cue')}</option>
           </select>
         </div>
         {(mode === 'auto' || mode === 'loop') && (
           <label className="field">
-            <FieldLabel tip="How long after this cue starts before the next cue fires.">After</FieldLabel>
+            <FieldLabel tip={t('How long after this cue starts before the next cue fires.')}>{t('After')}</FieldLabel>
             <SecondsField ms={cue.autoAfterMs ?? DEFAULT_AUTO_AFTER_MS} onCommit={(autoAfterMs) => onUpdate({ autoAfterMs })} />
           </label>
         )}
         {mode === 'loop' && (
           <div className="field">
-            <FieldLabel tip="The cue that fires when this wait ends, instead of the next row.">Loop to</FieldLabel>
+            <FieldLabel tip={t('The cue that fires when this wait ends, instead of the next row.')}>{t('Loop to')}</FieldLabel>
             <select
-              aria-label="Loop to cue"
+              aria-label={t('Loop to cue')}
               value={cues.some((item) => item.id === cue.loopToCueId) ? cue.loopToCueId : cue.id}
               onChange={(event) => onUpdate({ loopToCueId: event.target.value })}
             >
@@ -2074,30 +2104,30 @@ function CueInspector({
         {mode === 'follow' && (
           <>
             <div className="field">
-              <FieldLabel tip="The audio or video whose end starts the next cue. An output window for that screen has to be open.">Follow</FieldLabel>
+              <FieldLabel tip={t('The audio or video whose end starts the next cue. An output window for that screen has to be open.')}>{t('Follow')}</FieldLabel>
               <select
-                aria-label="Follow action"
+                aria-label={t('Follow action')}
                 value={cue.actions.some((action) => action.id === cue.followActionId) ? cue.followActionId : ''}
                 onChange={(event) => onUpdate({ followActionId: event.target.value || null })}
               >
-                <option value="">First audio or video</option>
+                <option value="">{t('First audio or video')}</option>
                 {cue.actions
                   .filter((action) => action.kind === 'audio' || action.kind === 'video')
                   .map((action) => (
                     <option key={action.id} value={action.id}>
-                      {actionSummary(action)}
+                      {localSummary(action)}
                     </option>
                   ))}
               </select>
             </div>
             <div className="field">
-              <FieldLabel tip="The cue that fires when that media ends. Next cue means the following row.">Then</FieldLabel>
+              <FieldLabel tip={t('The cue that fires when that media ends. Next cue means the following row.')}>{t('Then')}</FieldLabel>
               <select
-                aria-label="Cue after the media ends"
+                aria-label={t('Cue after the media ends')}
                 value={cue.loopToCueId ?? ''}
                 onChange={(event) => onUpdate({ loopToCueId: event.target.value || null })}
               >
-                <option value="">Next cue</option>
+                <option value="">{t('Next cue')}</option>
                 {cues.map((item) => (
                   <option key={item.id} value={item.id}>
                     {numbers.get(item.id)} {item.name}
@@ -2110,10 +2140,10 @@ function CueInspector({
         {isGroupCue && (
           <div className="group-note">
             <p className="empty">
-              Play runs these cues in order. Each cue uses its own After this cue, and other groups can play at the same time. GO still fires every cue in the group together, then moves standby past the group.
+              {t('Play runs these cues in order. Each cue uses its own After this cue, and other groups can play at the same time. GO still fires every cue in the group together, then moves standby past the group.')}
             </p>
             {kids.length === 0 ? (
-              <p className="empty">This group is empty.</p>
+              <p className="empty">{t('This group is empty.')}</p>
             ) : (
               <ul className="group-members">
                 {kids.map((child) => (
@@ -2128,7 +2158,7 @@ function CueInspector({
         {!isGroupCue && <div className="actions">
           {cue.actions.map((action) => {
             const control = isCueControl(action.kind)
-            const outputName = outputs.find((output) => output.id === action.outputId)?.name ?? 'Output'
+            const outputName = outputs.find((output) => output.id === action.outputId)?.name ?? t('Output')
             const closed = folded.has(action.id)
             return (
             <article key={action.id} className="action">
@@ -2137,7 +2167,7 @@ function CueInspector({
                   type="button"
                   className="twist"
                   aria-expanded={!closed}
-                  aria-label={closed ? 'Expand action' : 'Collapse action'}
+                  aria-label={closed ? t('Expand action') : t('Collapse action')}
                   onClick={() =>
                     setFolded((current) => {
                       const next = new Set(current)
@@ -2150,10 +2180,10 @@ function CueInspector({
                   {closed ? '▸' : '▾'}
                 </button>
                 <span className="action-summary">
-                  {control ? controlLabel(action, cues) : `${outputName} · ${actionSummary(action)}`}
+                  {control ? controlLabel(action, cues) : `${outputName} · ${localSummary(action)}`}
                 </span>
                 <button type="button" className="text-btn danger" onClick={() => onRemove(action.id)}>
-                  Remove
+                  {t('Remove')}
                 </button>
               </div>
               {!closed && (
@@ -2161,40 +2191,40 @@ function CueInspector({
               {control ? (
                 <>
                   <label className="field">
-                    <FieldLabel tip="Play starts another cue at the same moment as this one. Stop cuts a cue before this cue's actions start. Standby stays here, and that cue's After this cue does not run.">
-                      Does
+                    <FieldLabel tip={t('Play starts another cue at the same moment as this one. Stop cuts a cue before this cue\'s actions start. Standby stays here, and that cue\'s After this cue does not run.')}>
+                      {t('Does')}
                     </FieldLabel>
                     <select
-                      aria-label="Cue action"
+                      aria-label={t('Cue action')}
                       value={action.kind}
                       onChange={(event) => onPatch(action.id, { kind: event.target.value as MediaKind })}
                     >
-                      <option value="playCue">Play cue</option>
-                      <option value="stopCue">Stop cue</option>
+                      <option value="playCue">{t('Play cue')}</option>
+                      <option value="stopCue">{t('Stop cue')}</option>
                     </select>
                   </label>
                   <label className="field">
                     <FieldLabel
                       tip={
                         action.kind === 'stopCue'
-                          ? 'The cue that is cut when this cue fires. A group stops only that group.'
-                          : 'The cue that starts with this one. A group fires every cue inside it together.'
+                          ? t('The cue that is cut when this cue fires. A group stops only that group.')
+                          : t('The cue that starts with this one. A group fires every cue inside it together.')
                       }
                     >
-                      Cue
+                      {t('Cue')}
                     </FieldLabel>
                     <select
-                      aria-label="Cue to play or stop"
+                      aria-label={t('Cue to play or stop')}
                       value={cues.some((item) => item.id === action.targetCueId && item.id !== cue.id) ? action.targetCueId : ''}
                       onChange={(event) => onPatch(action.id, { targetCueId: event.target.value || null })}
                     >
-                      <option value="">Choose a cue</option>
+                      <option value="">{t('Choose a cue')}</option>
                       {cues
                         .filter((item) => item.id !== cue.id)
                         .map((item) => (
                           <option key={item.id} value={item.id}>
                             {numbers.get(item.id)} {item.name}
-                            {item.role === 'group' ? ' (group)' : ''}
+                            {item.role === 'group' ? t('(group)') : ''}
                           </option>
                         ))}
                     </select>
@@ -2203,7 +2233,7 @@ function CueInspector({
               ) : (
               <>
               <label className="field">
-                <FieldLabel tip="The screen, OSC, or MIDI output this action targets when the cue fires.">Output</FieldLabel>
+                <FieldLabel tip={t('The screen, OSC, or MIDI output this action targets when the cue fires.')}>{t('Output')}</FieldLabel>
                 <select value={action.outputId} onChange={(event) => onPatch(action.id, { outputId: event.target.value })}>
                   {outputs.map((output) => {
                     const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
@@ -2217,15 +2247,15 @@ function CueInspector({
               </label>
               {outputKindOf(outputs.find((output) => output.id === action.outputId) ?? { kind: 'screen' }) === 'screen' && (
                 <label className="field">
-                  <FieldLabel tip="What this action does on that output when the cue fires.">Media</FieldLabel>
+                  <FieldLabel tip={t('What this action does on that output when the cue fires.')}>{t('Media')}</FieldLabel>
                   <select value={action.kind} onChange={(event) => onPatch(action.id, { kind: event.target.value as MediaKind })}>
-                    <option value="image">Image</option>
-                    <option value="video">Video</option>
-                    <option value="audio">Audio</option>
-                    <option value="webpage">Web page</option>
-                    <option value="title">Title</option>
-                    <option value="fade">Fade</option>
-                    <option value="blackout">Blackout</option>
+                    <option value="image">{t('Image')}</option>
+                    <option value="video">{t('Video')}</option>
+                    <option value="audio">{t('Audio')}</option>
+                    <option value="webpage">{t('Web page')}</option>
+                    <option value="title">{t('Title')}</option>
+                    <option value="fade">{t('Fade')}</option>
+                    <option value="blackout">{t('Blackout')}</option>
                   </select>
                 </label>
               )}
@@ -2233,10 +2263,10 @@ function CueInspector({
               {action.kind === 'midi' && <MidiFields action={action} onPatch={(patch) => onPatch(action.id, patch)} />}
               {action.kind === 'webpage' && (
                 <label className="field">
-                  <FieldLabel tip="The web page that output opens when the cue fires.">Page URL</FieldLabel>
+                  <FieldLabel tip={t('The web page that output opens when the cue fires.')}>{t('Page URL')}</FieldLabel>
                   <TextCommit
                     value={action.src ?? ''}
-                    ariaLabel="Page URL"
+                    ariaLabel={t('Page URL')}
                     placeholder="https://"
                     onCommit={(value) => {
                       const next = normalizePage(value)
@@ -2251,9 +2281,9 @@ function CueInspector({
               )}
               {(action.kind === 'image' || action.kind === 'video' || action.kind === 'audio') && (
                 <div className="field">
-                  <FieldLabel tip="Upload a file, or pick one already in this project's library. Other cues in this project can use the same file.">File</FieldLabel>
+                  <FieldLabel tip={t('Upload a file, or pick one already in this project\'s library. Other cues in this project can use the same file.')}>{t('File')}</FieldLabel>
                   <select
-                    aria-label="Library file"
+                    aria-label={t('Library file')}
                     value={library.find((asset) => asset.src === action.src)?.id ?? ''}
                     onChange={(event) => {
                       const asset = library.find((item) => item.id === event.target.value)
@@ -2261,7 +2291,7 @@ function CueInspector({
                       onPatch(action.id, { src: asset.src, fileName: asset.fileName })
                     }}
                   >
-                    <option value="">{action.fileName || action.src ? 'From library' : 'Choose from library'}</option>
+                    <option value="">{action.fileName || action.src ? t('From library') : t('Choose from library')}</option>
                     {library
                       .filter((asset) => asset.kind === action.kind)
                       .map((asset) => (
@@ -2271,7 +2301,7 @@ function CueInspector({
                       ))}
                   </select>
                   <span className="file-btn">
-                    {uploadingId === action.id ? 'Uploading…' : action.fileName || action.src || 'Upload a new file'}
+                    {uploadingId === action.id ? t('Uploading…') : action.fileName || action.src || t('Upload a new file')}
                     <input
                       type="file"
                       hidden
@@ -2288,22 +2318,22 @@ function CueInspector({
               )}
               {action.kind === 'title' && (
                 <label className="field">
-                  <FieldLabel tip="The words drawn on that screen when the cue fires.">Title</FieldLabel>
-                  <TextCommit value={action.titleText ?? ''} ariaLabel="Title text" onCommit={(titleText) => onPatch(action.id, { titleText })} />
+                  <FieldLabel tip={t('The words drawn on that screen when the cue fires.')}>{t('Title')}</FieldLabel>
+                  <TextCommit value={action.titleText ?? ''} ariaLabel={t('Title text')} onCommit={(titleText) => onPatch(action.id, { titleText })} />
                 </label>
               )}
               {action.kind === 'fade' && (
                 <>
                   <label className="field volume">
-                    <FieldLabel tip="The level this fade reaches on that output when the cue fires, from 0 to 100.">Level {Math.round((action.volume ?? 0) * 100)}</FieldLabel>
+                    <FieldLabel tip={t('The level this fade reaches on that output when the cue fires, from 0 to 100.')}>{t('Level {level}', { level: Math.round((action.volume ?? 0) * 100) })}</FieldLabel>
                     <VolumeField value={action.volume ?? 0} onCommit={(volume) => onPatch(action.id, { volume })} />
                   </label>
                   <label className="field">
-                    <FieldLabel tip="How long that fade takes to reach the level.">Duration</FieldLabel>
+                    <FieldLabel tip={t('How long that fade takes to reach the level.')}>{t('Duration')}</FieldLabel>
                     <SecondsField
                       ms={action.durationMs ?? DEFAULT_FADE_MS}
                       maxMs={MAX_FADE_MS}
-                      ariaLabel="Fade duration"
+                      ariaLabel={t('Fade duration')}
                       onCommit={(durationMs) => onPatch(action.id, { durationMs: clampFadeMs(durationMs) })}
                     />
                   </label>
@@ -2317,10 +2347,10 @@ function CueInspector({
                       checked={!!action.loop}
                       onChange={(event) => onPatch(action.id, { loop: event.target.checked })}
                     />
-                    Loop
+                    {t('Loop')}
                   </label>
                   <label className="field volume">
-                    <FieldLabel tip="How loud this plays when the cue fires, from 0 to 100.">Volume {Math.round((action.volume ?? 1) * 100)}</FieldLabel>
+                    <FieldLabel tip={t('How loud this plays when the cue fires, from 0 to 100.')}>{t('Volume {level}', { level: Math.round((action.volume ?? 1) * 100) })}</FieldLabel>
                     <VolumeField value={action.volume ?? 1} onCommit={(volume) => onPatch(action.id, { volume })} />
                   </label>
                 </div>
@@ -2330,11 +2360,11 @@ function CueInspector({
               )}
               {action.kind === 'blackout' && (
                 <label className="field">
-                  <FieldLabel tip="How long the screen takes to go black when this cue fires.">Fade out</FieldLabel>
+                  <FieldLabel tip={t('How long the screen takes to go black when this cue fires.')}>{t('Fade out')}</FieldLabel>
                   <SecondsField
                     ms={action.fadeOutMs ?? 0}
                     maxMs={MAX_FADE_MS}
-                    ariaLabel="Fade out"
+                    ariaLabel={t('Fade out')}
                     onCommit={(fadeOutMs) => onPatch(action.id, { fadeOutMs: clampFadeMs(fadeOutMs) })}
                   />
                 </label>
@@ -2346,7 +2376,7 @@ function CueInspector({
             </article>
             )
           })}
-          {cue.actions.length === 0 && <p className="empty">This cue changes nothing. GO still advances standby.</p>}
+          {cue.actions.length === 0 && <p className="empty">{t('This cue changes nothing. GO still advances standby.')}</p>}
         </div>}
         {!isGroupCue && <form
           className="add-action"
@@ -2360,8 +2390,8 @@ function CueInspector({
             onAdd(draftOutput, activeKind)
           }}
         >
-          <select value={draftOutput} onChange={(event) => setDraftOutput(event.target.value)} aria-label="Output for the new action">
-            <option value={CUE_TARGET}>Another cue</option>
+          <select value={draftOutput} onChange={(event) => setDraftOutput(event.target.value)} aria-label={t('Output for the new action')}>
+            <option value={CUE_TARGET}>{t('Another cue')}</option>
             {outputs.map((output) => {
               const tag = outputKindOf(output) === 'osc' ? 'OSC' : outputKindOf(output) === 'midi' ? 'MIDI' : ''
               return (
@@ -2371,19 +2401,19 @@ function CueInspector({
               )
             })}
           </select>
-          <select value={activeKind} onChange={(event) => setDraftKind(event.target.value as MediaKind)} aria-label="Media for the new action">
+          <select value={activeKind} onChange={(event) => setDraftKind(event.target.value as MediaKind)} aria-label={t('Media for the new action')}>
             {kindChoices.map((kind) => (
               <option key={kind} value={kind}>
-                {KIND_LABEL[kind]}
+                {t(KIND_LABEL[kind])}
               </option>
             ))}
           </select>
           <button type="submit" disabled={draftOutput !== CUE_TARGET && !draftOutput}>
-            Add action
+            {t('Add action')}
           </button>
         </form>}
         {!isGroupCue && cueControlDraft && (
-          <p className="hint">Play starts that cue at the same time. Stop cuts it first. Standby stays here.</p>
+          <p className="hint">{t('Play starts that cue at the same time. Stop cuts it first. Standby stays here.')}</p>
         )}
       </fieldset>
     </div>
@@ -2428,27 +2458,27 @@ function FadeTimes({ action, onPatch }: { action: CueAction; onPatch: (patch: Ac
   return (
     <div className="fade-times">
       <label className="field">
-        <FieldLabel tip="How long this picture or sound takes to reach full level when the cue fires.">Fade in</FieldLabel>
+        <FieldLabel tip={t('How long this picture or sound takes to reach full level when the cue fires.')}>{t('Fade in')}</FieldLabel>
         <SecondsField
           ms={action.fadeInMs ?? 0}
           maxMs={MAX_FADE_MS}
-          ariaLabel="Fade in"
+          ariaLabel={t('Fade in')}
           onCommit={(fadeInMs) => onPatch({ fadeInMs: clampFadeMs(fadeInMs) })}
         />
       </label>
       <label className="field">
-        <FieldLabel tip="How long this picture or sound takes to leave when a later cue replaces it. Esc uses the longest of these.">Fade out</FieldLabel>
+        <FieldLabel tip={t('How long this picture or sound takes to leave when a later cue replaces it. Esc uses the longest of these.')}>{t('Fade out')}</FieldLabel>
         <SecondsField
           ms={action.fadeOutMs ?? 0}
           maxMs={MAX_FADE_MS}
-          ariaLabel="Fade out"
+          ariaLabel={t('Fade out')}
           onCommit={(fadeOutMs) => onPatch({ fadeOutMs: clampFadeMs(fadeOutMs) })}
         />
       </label>
       {layered && (
         <label className="check">
           <input type="checkbox" checked={!!action.fadeOthers} onChange={(event) => onPatch({ fadeOthers: event.target.checked })} />
-          Fade and stop the others
+          {t('Fade and stop the others')}
         </label>
       )}
     </div>
@@ -2478,7 +2508,7 @@ function SecondsField({
       min={0}
       max={maxMs / 1000}
       step={0.1}
-      aria-label={ariaLabel}
+      aria-label={t(ariaLabel)}
       value={draft}
       onFocus={() => {
         focused.current = true
@@ -2509,7 +2539,7 @@ function NoteField({ value, onCommit }: { value: string; onCommit: (value: strin
   return (
     <textarea
       className="note"
-      aria-label="Cue note"
+      aria-label={t('Cue note')}
       rows={2}
       value={draft}
       onFocus={() => {
@@ -2547,7 +2577,7 @@ function TextCommit({
   return (
     <input
       className={className}
-      aria-label={ariaLabel}
+      aria-label={t(ariaLabel)}
       placeholder={placeholder}
       disabled={disabled}
       value={draft}
@@ -2582,14 +2612,14 @@ function OscEmergencySection({
   return (
     <article className="output-card osc-emergency">
       <div className="output-title">
-        <h3 className="output-name">OSC Panic &amp; Hard stop</h3>
+        <h3 className="output-name">{t('OSC Panic & Hard stop')}</h3>
       </div>
       <p className="hint">
-        These address patterns go to every OSC output. Panic is the Panic button. Hard stop is Esc cut and fade done. Leave a list empty to skip OSC for that action.
+        {t('These address patterns go to every OSC output. Panic is the Panic button. Hard stop is Esc cut and fade done. Leave a list empty to skip OSC for that action.')}
       </p>
       <OscMessageList
-        label="Panic"
-        tip="Sent to all OSC devices when Panic fires."
+        label={t('Panic')}
+        tip={t('Sent to all OSC devices when Panic fires.')}
         messages={oscPanic}
         locked={locked}
         defaultAddress="/panic"
@@ -2597,8 +2627,8 @@ function OscEmergencySection({
         onChange={(next) => onChange({ oscPanic: next })}
       />
       <OscMessageList
-        label="Hard stop"
-        tip="Sent to all OSC devices when Esc cuts or a fade finishes."
+        label={t('Hard stop')}
+        tip={t('Sent to all OSC devices when Esc cuts or a fade finishes.')}
         messages={oscHardStop}
         locked={locked}
         defaultAddress="/stop"
@@ -2632,7 +2662,7 @@ function OscMessageList({
       {messages.map((message, index) => (
         <div key={`${index}-${message.address}`} className="osc-emergency-row">
           <label className="field">
-            <span className="field-label">Address</span>
+            <span className="field-label">{t('Address')}</span>
             <AddressField
               value={message.address}
               onCommit={(address) =>
@@ -2642,7 +2672,7 @@ function OscMessageList({
             />
           </label>
           <div className="osc-args">
-            <span className="field-label">Arguments</span>
+            <span className="field-label">{t('Arguments')}</span>
             {(message.args ?? []).map((arg, argIndex) => (
               <OscArgRow
                 key={`${argIndex}-${arg.type}`}
@@ -2681,7 +2711,7 @@ function OscMessageList({
                   )
                 }
               >
-                Add argument
+                {t('Add argument')}
               </button>
               <button
                 type="button"
@@ -2689,7 +2719,7 @@ function OscMessageList({
                 disabled={locked}
                 onClick={() => onChange(messages.filter((_, itemIndex) => itemIndex !== index))}
               >
-                Remove pattern
+                {t('Remove pattern')}
               </button>
             </div>
           </div>
@@ -2701,7 +2731,7 @@ function OscMessageList({
         disabled={locked || messages.length >= 32}
         onClick={() => onChange([...messages, { address: defaultAddress }])}
       >
-        Add {label.toLowerCase()} pattern
+        {t('Add {label} pattern', { label })}
       </button>
     </div>
   )
@@ -2720,7 +2750,7 @@ function OscFields({
   return (
     <>
       <label className="field">
-        <FieldLabel tip="The OSC address sent to this output when the cue fires.">Address</FieldLabel>
+        <FieldLabel tip={t('The OSC address sent to this output when the cue fires.')}>{t('Address')}</FieldLabel>
         <AddressField
           value={action.oscAddress ?? '/cue'}
           onCommit={(oscAddress) => onPatch({ oscAddress })}
@@ -2728,7 +2758,7 @@ function OscFields({
         />
       </label>
       <div className="osc-args">
-        <FieldLabel tip="The values sent with that OSC address.">Arguments</FieldLabel>
+        <FieldLabel tip={t('The values sent with that OSC address.')}>{t('Arguments')}</FieldLabel>
         {args.map((arg, index) => (
           <OscArgRow
             key={`${index}-${arg.type}`}
@@ -2743,7 +2773,7 @@ function OscFields({
           disabled={args.length >= 32}
           onClick={() => onPatch({ oscArgs: [...args, { type: 'i', value: 0 }] })}
         >
-          Add argument
+          {t('Add argument')}
         </button>
       </div>
     </>
@@ -2754,7 +2784,7 @@ function OscArgRow({ arg, onChange, onRemove }: { arg: OscArg; onChange: (arg: O
   return (
     <div className="arg-row">
       <select
-        aria-label="Argument type"
+        aria-label={t('Argument type')}
         value={arg.type}
         onChange={(event) => {
           const type = event.target.value as OscArgType
@@ -2763,16 +2793,16 @@ function OscArgRow({ arg, onChange, onRemove }: { arg: OscArg; onChange: (arg: O
           else onChange({ type, value: typeof arg.value === 'number' ? arg.value : 0 })
         }}
       >
-        <option value="i">int</option>
-        <option value="f">float</option>
-        <option value="s">string</option>
-        <option value="T">true</option>
-        <option value="F">false</option>
+        <option value="i">{t('int')}</option>
+        <option value="f">{t('float')}</option>
+        <option value="s">{t('string')}</option>
+        <option value="T">{t('true')}</option>
+        <option value="F">{t('false')}</option>
       </select>
       {arg.type === 's' && (
         <TextCommit
           value={typeof arg.value === 'string' ? arg.value : ''}
-          ariaLabel="Argument value"
+          ariaLabel={t('Argument value')}
           onCommit={(value) => onChange({ type: 's', value: value.slice(0, 200) })}
         />
       )}
@@ -2781,14 +2811,14 @@ function OscArgRow({ arg, onChange, onRemove }: { arg: OscArg; onChange: (arg: O
           value={typeof arg.value === 'number' ? arg.value : 0}
           min={-2147483648}
           max={2147483647}
-          ariaLabel="Argument value"
+          ariaLabel={t('Argument value')}
           onCommit={(value) => onChange({ type: 'i', value })}
         />
       )}
       {arg.type === 'f' && (
         <FloatField value={typeof arg.value === 'number' ? arg.value : 0} onCommit={(value) => onChange({ type: 'f', value })} />
       )}
-      <button type="button" className="text-btn" aria-label="Remove argument" onClick={onRemove}>
+      <button type="button" className="text-btn" aria-label={t('Remove argument')} onClick={onRemove}>
         ×
       </button>
     </div>
@@ -2797,51 +2827,51 @@ function OscArgRow({ arg, onChange, onRemove }: { arg: OscArg; onChange: (arg: O
 
 function MidiFields({ action, onPatch }: { action: CueAction; onPatch: (patch: ActionPatch) => void }) {
   const message = action.midiMessage ?? 'noteOn'
-  const data1Label = message === 'cc' ? 'Controller' : message === 'program' ? 'Program' : 'Note'
+  const data1Label = message === 'cc' ? 'Controller number' : message === 'program' ? 'Program' : 'Note number'
   const data2Label = message === 'cc' ? 'Value' : 'Velocity'
   return (
     <>
       <label className="field">
-        <FieldLabel tip="The kind of MIDI message sent when the cue fires.">Message</FieldLabel>
+        <FieldLabel tip={t('The kind of MIDI message sent when the cue fires.')}>{t('Message')}</FieldLabel>
         <select
-          aria-label="MIDI message"
+          aria-label={t('MIDI message')}
           value={message}
           onChange={(event) => onPatch({ midiMessage: event.target.value as MidiMessageKind })}
         >
-          <option value="noteOn">Note on</option>
-          <option value="noteOff">Note off</option>
-          <option value="cc">Control change</option>
-          <option value="program">Program change</option>
+          <option value="noteOn">{t('Note on')}</option>
+          <option value="noteOff">{t('Note off')}</option>
+          <option value="cc">{t('Control change')}</option>
+          <option value="program">{t('Program change')}</option>
         </select>
       </label>
       <label className="field">
-        <FieldLabel tip="The MIDI channel this message uses, from 1 to 16.">Channel</FieldLabel>
+        <FieldLabel tip={t('The MIDI channel this message uses, from 1 to 16.')}>{t('Channel')}</FieldLabel>
         <IntField
           value={action.midiChannel ?? 1}
           min={1}
           max={16}
-          ariaLabel="MIDI channel"
+          ariaLabel={t('MIDI channel')}
           onCommit={(midiChannel) => onPatch({ midiChannel })}
         />
       </label>
       <label className="field">
-        <FieldLabel tip={data1Label === 'Controller' ? 'The controller number sent with this control change.' : data1Label === 'Program' ? 'The program number sent when the cue fires.' : 'The note number sent when the cue fires.'}>{data1Label}</FieldLabel>
+        <FieldLabel tip={t(data1Label === 'Controller number' ? 'The controller number sent with this control change.' : data1Label === 'Program' ? 'The program number sent when the cue fires.' : 'The note number sent when the cue fires.')}>{t(data1Label)}</FieldLabel>
         <IntField
           value={action.midiData1 ?? 60}
           min={0}
           max={127}
-          ariaLabel={data1Label}
+          ariaLabel={t(data1Label)}
           onCommit={(midiData1) => onPatch({ midiData1 })}
         />
       </label>
       {message !== 'program' && (
         <label className="field">
-          <FieldLabel tip={data2Label === 'Value' ? 'The control value sent when the cue fires, from 0 to 127.' : 'How hard the note is played, from 0 to 127.'}>{data2Label}</FieldLabel>
+          <FieldLabel tip={t(data2Label === 'Value' ? 'The control value sent when the cue fires, from 0 to 127.' : 'How hard the note is played, from 0 to 127.')}>{t(data2Label)}</FieldLabel>
           <IntField
             value={action.midiData2 ?? 127}
             min={0}
             max={127}
-            ariaLabel={data2Label}
+            ariaLabel={t(data2Label)}
             onCommit={(midiData2) => onPatch({ midiData2 })}
           />
         </label>
@@ -2876,7 +2906,7 @@ function IntField({
       min={min}
       max={max}
       step={1}
-      aria-label={ariaLabel}
+      aria-label={t(ariaLabel)}
       disabled={disabled}
       value={draft}
       onFocus={() => {
@@ -2909,7 +2939,7 @@ function FloatField({ value, onCommit }: { value: number; onCommit: (value: numb
     <input
       type="number"
       step="any"
-      aria-label="Argument value"
+      aria-label={t('Argument value')}
       value={draft}
       onFocus={() => {
         focused.current = true
@@ -2949,7 +2979,7 @@ function HostField({
   }, [value])
   return (
     <input
-      aria-label="OSC host"
+      aria-label={t('OSC host')}
       spellCheck={false}
       disabled={disabled}
       value={draft}
@@ -2999,7 +3029,7 @@ function AddressField({
   return (
     <input
       className="mono"
-      aria-label={label}
+      aria-label={t(label)}
       spellCheck={false}
       value={draft}
       onFocus={() => {
@@ -3050,7 +3080,7 @@ function VolumeField({ value, onCommit }: { value: number; onCommit: (volume: nu
       max={1}
       step={0.01}
       value={draft}
-      aria-label="Volume"
+      aria-label={t('Volume')}
       onChange={(event) => setDraft(Number(event.target.value))}
       onPointerUp={(event) => onCommit(Number((event.target as HTMLInputElement).value))}
       onKeyUp={(event) => onCommit(Number((event.target as HTMLInputElement).value))}

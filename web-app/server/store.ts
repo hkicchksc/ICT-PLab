@@ -34,7 +34,7 @@ export interface Persisted extends ShowFile {
 
 export function defaultShow(): Persisted {
   return {
-    name: 'SyncLab',
+    name: 'PLab',
     outputs: [
       { id: 'stage-left', name: 'Stage Left', kind: 'screen' },
       { id: 'stage-right', name: 'Stage Right', kind: 'screen' },

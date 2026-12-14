@@ -15,7 +15,7 @@
   --danger: #ff8d82;
   --osc: #5eb6ff;
   --osc-dim: rgba(94, 182, 255, 0.18);
-  font-family: "Segoe UI", "Avenir Next", sans-serif;
+  font-family: "Segoe UI", "Avenir Next", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans TC", sans-serif;
   font-size: 14px;
   line-height: 1.4;
   color: var(--text);
@@ -51,13 +51,48 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 }
 .brand, .presence { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .mark {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--amber);
-  box-shadow: 0 0 10px var(--amber);
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex: none;
+  filter: drop-shadow(0 0 6px rgba(240, 180, 41, 0.55));
 }
-.word { font-size: 12px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; }
+.word { font-size: 13px; font-weight: 700; letter-spacing: 0.04em; }
+a.word-link { color: inherit; text-decoration: none; }
+.lang-switch {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.lang-switch button {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 650;
+}
+.lang-switch button.is-on { color: var(--text); background: var(--panel-2); }
+.readme-app {
+  height: 100%;
+  display: grid;
+  grid-template-rows: 56px minmax(0, 1fr);
+  background: var(--bg);
+}
+.readme-body {
+  overflow: auto;
+  padding: 28px 32px 80px;
+  max-width: 760px;
+}
+.readme-body h1 { margin: 0 0 12px; font-size: 32px; font-weight: 650; letter-spacing: 0; text-transform: none; color: var(--text); }
+.readme-body h2 { margin: 28px 0 8px; letter-spacing: 0.04em; text-transform: none; color: var(--text); font-size: 16px; }
+.readme-body p { margin: 0 0 12px; max-width: 68ch; }
+.readme-body .lede { color: var(--muted); font-size: 16px; }
+.readme-body ul, .readme-body ol { margin: 0 0 12px; padding-left: 1.3em; max-width: 68ch; }
+.readme-body li { margin: 0 0 8px; }
+.readme-body li strong { color: var(--text); }
+.output-lang { position: fixed; top: 16px; right: 16px; z-index: 9; }
 .show-name, .operator, .output-name {
   background: transparent;
   border: 1px solid transparent;
@@ -613,7 +648,8 @@ textarea.note {
   padding: 24px;
 }
 .picker h1 { margin: 0; font-size: 28px; font-weight: 650; }
-.picker-kicker { margin: 0; letter-spacing: 0.16em; text-transform: uppercase; color: var(--amber); }
+.picker-mark { width: 28px; height: 28px; filter: drop-shadow(0 0 8px rgba(240, 180, 41, 0.45)); }
+.picker-kicker { margin: 0; letter-spacing: 0.08em; color: var(--amber); }
 .picker-copy { margin: 0; max-width: 420px; text-align: center; color: var(--muted); }
 .picker-links { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 .picker-links a, .picker-home {

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title SyncLab
+title PLab
 cd /d "%~dp0web-app"
 
 where node >nul 2>&1
@@ -21,7 +21,7 @@ if not exist "node_modules\" (
 )
 
 echo.
-echo Building SyncLab...
+echo Building PLab...
 call npm run build
 if errorlevel 1 (
   echo Build failed.
@@ -30,17 +30,17 @@ if errorlevel 1 (
 )
 
 echo.
-echo SyncLab
+echo PLab
 echo   http://localhost:5178
 echo.
 echo The server prints LAN addresses on startup. Press Ctrl+C to stop.
 echo.
 
 set PORT=5178
-start "SyncLab browser" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:5178"
+start "PLab browser" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:5178"
 
 call npm start
-title SyncLab
+title PLab
 echo.
-echo SyncLab stopped.
+echo PLab stopped.
 pause

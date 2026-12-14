@@ -43,7 +43,7 @@ class ShowLog {
     const entry: LogEntry = { id: this.nextId++, at: Date.now(), level, message }
     this.entries.push(entry)
     if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
-    const line = `[SyncLab] ${message}`
+    const line = `[PLab] ${message}`
     if (level === 'error') console.error(line)
     else if (level === 'warn') console.warn(line)
     else console.log(line)

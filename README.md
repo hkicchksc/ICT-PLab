@@ -1,4 +1,4 @@
-# SyncLab
+# PLab
 
 A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, or web page together, scheduled against one server clock (about 100 ms on a local network).
 
@@ -28,7 +28,7 @@ One GO applies every action in the cue at the same instant. An output the cue do
 
 When standby changes, each involved output **arms**: it fetches and decodes the file, or loads the page, before GO. The controller shows which outputs are still loading or offline. GO is still allowed if a machine is late; that machine starts as soon as it can.
 
-The fire message carries a server time slightly ahead of now. Each output keeps a smoothed offset from the server clock and waits until that time. If the message arrives late, it plays immediately. Press **D** on an output to hide the on-screen sync readout.
+The fire message carries a server time slightly ahead of now. Each output keeps a smoothed offset from the server clock and waits until that time. If the message arrives late, it plays immediately. The on-screen sync readout stays hidden until you press **D**.
 
 **Panic** clears every output and stops sound. The standby pointer stays where it is. A machine that refreshes or rejoins receives the current look and catches up instead of waiting for the next GO.
 

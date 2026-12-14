@@ -318,7 +318,7 @@ async function importUpload(hub: Hub, req: express.Request, res: express.Respons
     res.json(info)
   } catch (err) {
     hub.abortImport(prepared.id)
-    const message = err instanceof Error && !(err instanceof SyntaxError) ? err.message : 'This file is not a SyncLab project'
+    const message = err instanceof Error && !(err instanceof SyntaxError) ? err.message : 'This file is not a PLab project'
     if (!res.headersSent) res.status(400).json({ error: message })
     else next(err)
   } finally {
@@ -344,7 +344,7 @@ async function readImport(filePath: string, originalName: string, mediaDir: stri
     const text = await fs.promises.readFile(filePath, 'utf8')
     return JSON.parse(text.replace(/^\uFEFF/, ''))
   }
-  throw new Error('This file is not a SyncLab project')
+  throw new Error('This file is not a PLab project')
 }
 
 function invokedDirectly(): boolean {
@@ -354,7 +354,7 @@ function invokedDirectly(): boolean {
 }
 
 if (invokedDirectly()) {
-  process.title = 'SyncLab'
+  process.title = 'PLab'
   const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(rootDir, 'data')
   const port = Number(process.env.PORT ?? 8788)
   const host = process.env.HOST ?? '0.0.0.0'

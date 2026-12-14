@@ -306,7 +306,7 @@ export class ProjectLibrary {
   }
 
   commitImport(id: string, raw: unknown): ProjectInfo {
-    if (!ID_OK.test(id)) throw new Error('This file is not a SyncLab project')
+    if (!ID_OK.test(id)) throw new Error('This file is not a PLab project')
     const show = sanitizeShow(unwrapProject(raw))
     const dir = this.projectDir(id)
     fs.mkdirSync(path.join(dir, 'media'), { recursive: true })
@@ -348,7 +348,7 @@ export class ProjectLibrary {
       fs.mkdirSync(path.join(dir, 'media'), { recursive: true })
     }
     // Point the catalog at the folder before reading it, so a failed load can be retried.
-    this.catalog = { activeId: id, projects: [{ id, name: 'SyncLab' }] }
+    this.catalog = { activeId: id, projects: [{ id, name: 'PLab' }] }
     this.writeCatalog()
     const store = this.load(id)
     this.catalog.projects[0].name = store.data.name
@@ -363,12 +363,12 @@ export class ProjectLibrary {
       for (const item of (parsed as Catalog).projects) {
         if (!item || typeof item.id !== 'string' || !ID_OK.test(item.id)) continue
         if (!fs.existsSync(path.join(this.projectDir(item.id), 'show.json'))) continue
-        projects.push({ id: item.id, name: typeof item.name === 'string' && item.name.trim() ? clipText(item.name, 80) : 'SyncLab' })
+        projects.push({ id: item.id, name: typeof item.name === 'string' && item.name.trim() ? clipText(item.name, 80) : 'PLab' })
       }
     }
     if (projects.length === 0) {
       this.catalog = { activeId: '', projects: [] }
-      const created = this.create('SyncLab')
+      const created = this.create('PLab')
       this.catalog.activeId = created.id
       this.writeCatalog()
       return { activeId: created.id, projects: [{ id: created.id, name: created.name }] }

@@ -151,16 +151,16 @@ async function findEocd(file: fs.promises.FileHandle, size: number): Promise<{ c
     if (cdOffset === MAX_ZIP || cdSize === MAX_ZIP) throw new Error('This project is too large to import')
     return { count: buf.readUInt16LE(i + 10), cdSize, cdOffset }
   }
-  throw new Error('This file is not a SyncLab project')
+  throw new Error('This file is not a PLab project')
 }
 
 function parseCentral(buf: Buffer, count: number): CdEntry[] {
   const entries: CdEntry[] = []
   let pos = 0
   while (entries.length < count && pos + 46 <= buf.length) {
-    if (buf.readUInt32LE(pos) !== 0x02014b50) throw new Error('This file is not a SyncLab project')
+    if (buf.readUInt32LE(pos) !== 0x02014b50) throw new Error('This file is not a PLab project')
     const flags = buf.readUInt16LE(pos + 8)
-    if (flags & 0x1) throw new Error('This file is not a SyncLab project')
+    if (flags & 0x1) throw new Error('This file is not a PLab project')
     const method = buf.readUInt16LE(pos + 10)
     const compSize = buf.readUInt32LE(pos + 20)
     const nameLen = buf.readUInt16LE(pos + 28)
@@ -172,7 +172,7 @@ function parseCentral(buf: Buffer, count: number): CdEntry[] {
     entries.push({ name, method, compSize, localOffset })
     pos += 46 + nameLen + extraLen + commentLen
   }
-  if (entries.length !== count) throw new Error('This file is not a SyncLab project')
+  if (entries.length !== count) throw new Error('This file is not a PLab project')
   return entries
 }
 
@@ -180,7 +180,7 @@ function inside(root: string, dest: string): string {
   const resolvedRoot = path.resolve(root)
   const resolved = path.resolve(dest)
   if (resolved !== resolvedRoot && !resolved.startsWith(resolvedRoot + path.sep)) {
-    throw new Error('This file is not a SyncLab project')
+    throw new Error('This file is not a PLab project')
   }
   return resolved
 }
@@ -205,7 +205,7 @@ async function writeEntry(zipPath: string, start: number, compSize: number, meth
     await pipeline(input, output)
     return
   }
-  if (method !== 8) throw new Error('This file is not a SyncLab project')
+  if (method !== 8) throw new Error('This file is not a PLab project')
   await pipeline(input, createInflateRaw(), output)
 }
 
@@ -217,7 +217,7 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
     const eocd = await findEocd(file, stat.size)
     const central = Buffer.alloc(eocd.cdSize)
     const read = await file.read(central, 0, eocd.cdSize, eocd.cdOffset)
-    if (read.bytesRead !== eocd.cdSize) throw new Error('This file is not a SyncLab project')
+    if (read.bytesRead !== eocd.cdSize) throw new Error('This file is not a PLab project')
     const entries = parseCentral(central, eocd.count)
     let project: Buffer | null = null
     let legacy: Buffer | null = null
@@ -225,11 +225,11 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
     for (const entry of entries) {
       const kind = classify(entry.name)
       if (!kind) continue
-      if (entry.method !== 0 && entry.method !== 8) throw new Error('This file is not a SyncLab project')
+      if (entry.method !== 0 && entry.method !== 8) throw new Error('This file is not a PLab project')
       const header = Buffer.alloc(30)
       const headerRead = await file.read(header, 0, 30, entry.localOffset)
       if (headerRead.bytesRead !== 30 || header.readUInt32LE(0) !== 0x04034b50) {
-        throw new Error('This file is not a SyncLab project')
+        throw new Error('This file is not a PLab project')
       }
       const nameLen = header.readUInt16LE(26)
       const extraLen = header.readUInt16LE(28)
@@ -240,13 +240,13 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
         else legacy = bytes
         continue
       }
-      if (seen.has(kind.file)) throw new Error('This file is not a SyncLab project')
+      if (seen.has(kind.file)) throw new Error('This file is not a PLab project')
       seen.add(kind.file)
       const dest = inside(mediaDir, path.join(mediaDir, kind.file))
       await writeEntry(zipPath, dataStart, entry.compSize, entry.method, dest)
     }
     const json = project ?? legacy
-    if (!json) throw new Error('This file is not a SyncLab project')
+    if (!json) throw new Error('This file is not a PLab project')
     return json
   } finally {
     await file.close()

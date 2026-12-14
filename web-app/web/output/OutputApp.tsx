@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { outputKindOf, type OutputDef, type OutputKind, type ServerMessage } from '@shared/protocol'
+import { LangSwitch, t, useI18n } from '../i18n'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
 import { OutputPlayer } from './player'
 
@@ -11,18 +12,19 @@ interface Readout {
 function readoutLine(readout: Readout): { text: string; warn: boolean } {
   if (readout.kind === 'fired') {
     const ms = Math.round(readout.skewMs ?? 0)
-    return { text: `fired ${ms > 0 ? '+' : ''}${ms} ms from goAt`, warn: Math.abs(ms) > 100 }
+    return { text: t('fired {ms} ms from goAt', { ms: `${ms > 0 ? '+' : ''}${ms}` }), warn: Math.abs(ms) > 100 }
   }
-  if (readout.kind === 'catchup') return { text: 'catch-up', warn: false }
-  if (readout.kind === 'clear') return { text: 'black', warn: false }
-  if (readout.kind === 'fade') return { text: 'fading', warn: false }
-  if (readout.kind === 'panic') return { text: 'panic', warn: false }
-  return { text: 'Waiting for GO', warn: false }
+  if (readout.kind === 'catchup') return { text: t('catch-up'), warn: false }
+  if (readout.kind === 'clear') return { text: t('black'), warn: false }
+  if (readout.kind === 'fade') return { text: t('fading'), warn: false }
+  if (readout.kind === 'panic') return { text: t('panic'), warn: false }
+  return { text: t('Waiting for GO'), warn: false }
 }
 
 type StageMode = 'pending' | 'screen' | 'device' | 'missing'
 
 export function OutputApp({ outputId, projectId }: { outputId: string; projectId?: string | null }) {
+  const { locale } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
   const playerRef = useRef<OutputPlayer | null>(null)
   const [unlocked, setUnlocked] = useState(false)
@@ -32,7 +34,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
   const [choices, setChoices] = useState<OutputDef[]>([])
   const [readout, setReadout] = useState<Readout>({ kind: 'waiting' })
   const [clock, setClock] = useState({ ready: false, offsetMs: 0, rttMs: null as number | null })
-  const [showDebug, setShowDebug] = useState(true)
+  const [showDebug, setShowDebug] = useState(false)
   const [mode, setMode] = useState<StageMode>('pending')
   const [deviceKind, setDeviceKind] = useState<OutputKind>('osc')
 
@@ -155,8 +157,8 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
   }, [outputId, projectId])
 
   useLayoutEffect(() => {
-    document.title = known ? `${outputName} · SyncLab` : 'SyncLab output'
-  }, [known, outputName])
+    document.title = known ? `${outputName} · PLab` : t('PLab output')
+  }, [known, outputName, locale])
 
   useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -167,7 +169,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
   }, [])
 
   const line = readoutLine(readout)
-  const linkText = status === 'closed' ? 'Reconnecting…' : 'Connecting…'
+  const linkText = status === 'closed' ? t('Reconnecting…') : t('Connecting…')
 
   return (
     <div className="output-app">
@@ -176,7 +178,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
         <div className={line.warn ? 'debug-readout warn' : 'debug-readout'}>
           <div>{outputName}</div>
           <div>{line.text}</div>
-          <div>{clock.ready ? `rtt ${clock.rttMs} ms · offset ${clock.offsetMs} ms` : 'clock waiting'}</div>
+          <div>{clock.ready ? t('rtt {rtt} ms · offset {offset} ms', { rtt: clock.rttMs ?? '—', offset: clock.offsetMs ?? '—' }) : t('clock waiting')}</div>
         </div>
       )}
       {status !== 'open' && known && unlocked && mode === 'screen' && <div className="link-banner">{linkText}</div>}
@@ -190,29 +192,31 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
           }}
         >
           <span className="unlock-name">{outputName}</span>
-          <span className="unlock-title">Click to enable audio and fullscreen</span>
-          <span className="unlock-hint">D hides the sync readout</span>
+          <span className="unlock-title">{t('Click to enable audio and fullscreen')}</span>
+          <span className="unlock-hint">{t('D shows the sync readout')}</span>
           {status !== 'open' && <span className="unlock-hint">{linkText}</span>}
         </button>
       )}
       {mode === 'device' && (
         <div className="picker">
-          <p className="picker-kicker">SyncLab</p>
+          <img className="picker-mark" src="/favicon.svg" alt="" />
+          <p className="picker-kicker">PLab</p>
           <h1>{outputName}</h1>
           <p className="picker-copy">
             {deviceKind === 'osc'
-              ? 'OSC is sent by the show server when a cue fires. Set the address on the controller.'
-              : 'MIDI is sent by the show server when a cue fires. Choose the port on the controller.'}
+              ? t('OSC is sent by the show server when a cue fires. Set the address on the controller.')
+              : t('MIDI is sent by the show server when a cue fires. Choose the port on the controller.')}
           </p>
           <a className="picker-home" href="/">
-            Back to controller
+            {t('Back to controller')}
           </a>
         </div>
       )}
       {mode === 'missing' && (
         <div className="picker">
-          <p className="picker-kicker">SyncLab</p>
-          <h1>This output is not in the show</h1>
+          <img className="picker-mark" src="/favicon.svg" alt="" />
+          <p className="picker-kicker">PLab</p>
+          <h1>{t('This output is not in the show')}</h1>
           <div className="picker-links">
             {choices.map((output) => (
               <a key={output.id} href={`/out/${encodeURIComponent(output.id)}${projectId ? `?project=${encodeURIComponent(projectId)}` : ''}`}>
@@ -221,8 +225,13 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
             ))}
           </div>
           <a className="picker-home" href="/">
-            Back to controller
+            {t('Back to controller')}
           </a>
+        </div>
+      )}
+      {(mode !== 'screen' || !unlocked) && (
+        <div className="output-lang">
+          <LangSwitch />
         </div>
       )}
     </div>

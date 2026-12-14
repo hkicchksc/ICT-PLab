@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { LangSwitch, t, useI18n } from '../i18n'
 
 interface LogEntry {
   id: number
@@ -12,6 +13,7 @@ function formatTime(at: number): string {
 }
 
 export function LogsApp() {
+  const { locale } = useI18n()
   const [entries, setEntries] = useState<LogEntry[]>([])
   const [error, setError] = useState<string | null>(null)
   const [paused, setPaused] = useState(false)
@@ -22,8 +24,8 @@ export function LogsApp() {
   pausedRef.current = paused
 
   useEffect(() => {
-    document.title = 'Logs · SyncLab'
-  }, [])
+    document.title = t('Logs · PLab')
+  }, [locale])
 
   useEffect(() => {
     let cancelled = false
@@ -74,21 +76,22 @@ export function LogsApp() {
     <div className="logs-app">
       <header className="logs-top">
         <div className="brand">
-          <span className="mark" aria-hidden="true" />
-          <span className="word">SyncLab</span>
-          <strong>Logs</strong>
+          <img className="mark" src="/favicon.svg" alt="" />
+          <span className="word">PLab</span>
+          <strong>{t('Logs')}</strong>
         </div>
         <div className="logs-tools">
-          {error && <span className="err">{error}</span>}
+          {error && <span className="err">{t(error)}</span>}
+          <LangSwitch />
           <input
             className="logs-filter"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
-            placeholder="Filter"
-            aria-label="Filter logs"
+            placeholder={t('Filter')}
+            aria-label={t('Filter logs')}
           />
           <button type="button" className="text-btn" onClick={() => setPaused((value) => !value)}>
-            {paused ? 'Resume' : 'Pause'}
+            {paused ? t('Resume') : t('Pause')}
           </button>
           <button
             type="button"
@@ -98,15 +101,18 @@ export function LogsApp() {
               lastId.current = 0
             }}
           >
-            Clear view
+            {t('Clear view')}
           </button>
+          <a className="text-btn" href="/readme">
+            {t('Readme')}
+          </a>
           <a className="text-btn" href="/">
-            Controller
+            {t('Controller')}
           </a>
         </div>
       </header>
       <pre className="logs-stream" aria-live="polite">
-        {visible.length === 0 && <span className="empty">No log lines yet. Fire a cue from the controller to see activity.</span>}
+        {visible.length === 0 && <span className="empty">{t('No log lines yet. Fire a cue from the controller to see activity.')}</span>}
         {visible.map((entry) => (
           <div key={entry.id} className={`log-line level-${entry.level}`}>
             <span className="log-time">{formatTime(entry.at)}</span>

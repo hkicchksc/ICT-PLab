@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { t, useI18n } from '../i18n'
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_LABELS,
@@ -26,6 +27,7 @@ export function SettingsDialog({
   onLayout: (next: PanelLayout) => void
   onClose: () => void
 }) {
+  useI18n()
   const [draft, setDraft] = useState(shortcuts)
   const [listening, setListening] = useState<ShortcutAction | null>(null)
   const [hint, setHint] = useState<string | null>(null)
@@ -44,7 +46,7 @@ export function SettingsDialog({
       if (!binding) return
       const conflict = findConflict(draft, listening, binding)
       if (conflict) {
-        setHint(`Already used by ${SHORTCUT_LABELS[conflict]}`)
+        setHint(t('Already used by {label}', { label: t(SHORTCUT_LABELS[conflict]) }))
         return
       }
       const next = { ...draft, [listening]: binding }
@@ -83,47 +85,47 @@ export function SettingsDialog({
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose()
     }}>
-      <div className="modal settings-modal" role="dialog" aria-label="Controller settings">
+      <div className="modal settings-modal" role="dialog" aria-label={t('Controller settings')}>
         <div className="modal-head">
-          <h2>Settings</h2>
+          <h2>{t('Settings')}</h2>
           <button type="button" className="text-btn" onClick={onClose}>
-            Close
+            {t('Close')}
           </button>
         </div>
         <div className="modal-body">
           <section className="settings-section">
-            <h3>Panels</h3>
-            <p className="hint">Resize by dragging the handles between columns. Hide panels you do not need for this client.</p>
+            <h3>{t('Panels')}</h3>
+            <p className="hint">{t('Resize by dragging the handles between columns. Hide panels you do not need for this client.')}</p>
             <div className="settings-checks">
               <label className="check">
                 <input type="checkbox" checked={layout.cuesVisible} onChange={(event) => patchLayout({ cuesVisible: event.target.checked })} />
-                Cue list
+                {t('Cue list')}
               </label>
               <label className="check">
                 <input type="checkbox" checked={layout.inspectorVisible} onChange={(event) => patchLayout({ inspectorVisible: event.target.checked })} />
-                Cue settings
+                {t('Cue settings')}
               </label>
               <label className="check">
                 <input type="checkbox" checked={layout.outputsVisible} onChange={(event) => patchLayout({ outputsVisible: event.target.checked })} />
-                Outputs
+                {t('Outputs')}
               </label>
               <label className="check">
                 <input type="checkbox" checked={layout.libraryVisible} onChange={(event) => patchLayout({ libraryVisible: event.target.checked })} />
-                Media library
+                {t('Media library')}
               </label>
             </div>
             <button type="button" className="text-btn" onClick={resetLayout}>
-              Reset panel layout
+              {t('Reset panel layout')}
             </button>
           </section>
           <section className="settings-section">
-            <h3>Shortcuts</h3>
-            <p className="hint">Click a binding, then press the new key. Esc cancels capture.</p>
+            <h3>{t('Shortcuts')}</h3>
+            <p className="hint">{t('Click a binding, then press the new key. Esc cancels capture.')}</p>
             {hint && <p className="warn-line">{hint}</p>}
             <ul className="shortcut-list">
               {ACTIONS.map((action) => (
                 <li key={action}>
-                  <span>{SHORTCUT_LABELS[action]}</span>
+                  <span>{t(SHORTCUT_LABELS[action])}</span>
                   <button
                     type="button"
                     className={`shortcut-bind${listening === action ? ' is-listening' : ''}`}
@@ -132,22 +134,22 @@ export function SettingsDialog({
                       setListening(action)
                     }}
                   >
-                    {listening === action ? 'Press a key…' : formatBinding(draft[action])}
+                    {listening === action ? t('Press a key…') : formatBinding(draft[action])}
                   </button>
                 </li>
               ))}
             </ul>
             <button type="button" className="text-btn" onClick={resetShortcuts}>
-              Reset shortcuts
+              {t('Reset shortcuts')}
             </button>
           </section>
           <section className="settings-section">
-            <h3>Projects &amp; clients</h3>
+            <h3>{t('Projects & clients')}</h3>
+            <p className="hint">{t('Use Projects in the top bar to work in another show. That switch stays on this client. Other clients keep the project they already have open.')}</p>
             <p className="hint">
-              Use <strong>Projects</strong> in the top bar to work in another show. That switch stays on this client. Other clients keep the project they already have open.
-            </p>
-            <p className="hint">
-              Live server log: <a href="/logs" target="_blank" rel="noreferrer">/logs</a>
+              {t('Live server log:')} <a href="/logs" target="_blank" rel="noreferrer">/logs</a>
+              {' · '}
+              <a href="/readme" target="_blank" rel="noreferrer">{t('Readme')}</a>
             </p>
           </section>
         </div>
