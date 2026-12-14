@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <title>PLab Screen Mapping</title>
+    
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    
+    <link rel="stylesheet" href="css/style.css">
+    <style>
+        .asset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; padding: 5px; }
+        .asset-item { aspect-ratio: 16/9; background: #333; border: 1px solid #444; cursor: pointer; position: relative; overflow: hidden; display:flex; align-items:center; justify-content:center; }
+        .asset-item:hover { border-color: #00bcd4; }
+        .asset-item img, .asset-item video { width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+        .asset-type-icon { position: absolute; bottom: 0; left: 0; width: 100%; background: rgba(0,0,0,0.7); color: #fff; font-size: 10px; padding: 2px; text-align: center; }
+        .remove-asset-btn { position: absolute; top:0; right:0; background:rgba(255, 0, 0, 0.8); color:white; border:none; width:20px; height:20px; font-size:12px; cursor:pointer; display:none; align-items: center; justify-content: center; }
+        .asset-item:hover .remove-asset-btn { display:flex; }
+        #btn-live-preview { font-size: 12px; }
+        #btn-live-preview[aria-pressed="true"] { background: #00bcd4; color: #000; font-weight: bold; }
+        #plab-map-status { font-size: 11px; color: #ff8a80; max-width: 280px; line-height: 1.25; }
+    </style>
+</head>
+<body>
+
+<header>
+    <div class="toolbar-group">
+        <h1><img src="/favicon.svg" alt="PLab" style="height: 28px; width: auto; vertical-align: middle;"></h1>
+        
+        <div class="control-cluster">
+            <select id="proj-selector" style="max-width: 140px;"></select>
+            <button id="btn-add-proj" title="Add Projector" class="icon-btn-small">+</button>
+          <button id="btn-remove-proj" title="Remove Projector" class="icon-btn-small" style="color:#ff8a80 !important;">-</button>
+            <button id="btn-add-vp" title="Add Virtual Projector" class="icon-btn-small" style="color:#00bcd4 !important;">VP+</button>
+            <button id="btn-settings" title="Settings" class="icon-btn-small">⚙️</button>
+        </div>
+        
+        <div class="divider"></div>
+        
+        <button id="btn-identify" title="Identify Projectors">🆔</button>
+    </div>
+    
+    <div class="toolbar-group">
+        <div class="control-cluster">
+            <button id="btn-undo" title="Undo">↩</button>
+            <button id="btn-redo" title="Redo">↪</button>
+        </div>
+        
+        <div class="divider"></div>
+
+        <button id="btn-grid"># Grid</button>
+        <button id="btn-play" class="play-btn">▶ Play</button>
+    </div>
+    
+    <div class="toolbar-group">
+        <div class="res-input">
+            <span style="font-size:10px; color:#666;">RES</span>
+            <input type="number" id="proj-w" value="1024" title="Width">
+            <span style="color:#444">×</span>
+            <input type="number" id="proj-h" value="768" title="Height">
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="control-cluster">
+            <select id="sel-lang" class="compact-select">
+                <option value="zh-TW">繁</option>
+                <option value="en">En</option>
+            </select>
+            <select id="sel-font-size" class="compact-select">
+                <option value="12px">A</option>
+                <option value="14px">A+</option>
+            </select>
+        </div>
+
+        <div class="divider"></div>
+
+        <button id="btn-import" type="button" onclick="document.getElementById('loadInput').click()" title="Import Screen Mapping project (ZIP)">Import</button>
+        <input type="file" id="loadInput" style="display:none" accept=".zip,application/zip">
+        <button id="btn-live-preview" type="button" aria-pressed="false" title="Audition on projectors (does not GO or change standby). Off restores the house look.">Audition</button>
+        <span id="plab-map-status" role="status"></span>
+        <button id="btn-open-window" class="primary">📺 輸出</button>
+    </div>
+</header>
+
+<div class="workspace">
+    <div class="sidebar" id="sidebar-left">
+        <div class="sidebar-section" style="flex: 0 0 auto; max-height: 30%;">
+            <div class="sidebar-header">
+                <span>場景列表</span>
+                <div></div> 
+            </div>
+            <div class="list-container group-list" id="group-list-container"></div>
+        </div>
+
+        <div class="sidebar-section" style="flex: 1; overflow: hidden; display:flex; flex-direction:column;">
+            <div class="sidebar-header">
+                <span>圖層列表</span>
+                <div style="display:flex; gap:4px;">
+                    <button class="icon-btn" style="color:#aaa; font-size:10px;" onclick="openSplitCropDialog()" title="Split to Projectors">⊞ Split</button>
+                    <button class="icon-btn" style="color:#00bcd4; font-weight:bold;" onclick="addLayer()">+ 新增</button>
+                </div>
+            </div>
+            <div class="list-container" id="layer-list-container"></div>
+        </div>
+
+        <div class="sidebar-section" style="flex: 0 0 30%; border-top: 1px solid #333; display:flex; flex-direction:column;">
+            <div class="sidebar-header">
+                <span>素材庫</span>
+                <button class="icon-btn" style="color:#00bcd4;" onclick="document.getElementById('inp-asset-upload').click()" title="Add to project Library">+ 匯入</button>
+                <input type="file" id="inp-asset-upload" multiple style="display:none" accept="image/*,video/*">
+            </div>
+            <div class="list-container asset-grid" id="asset-library-container" style="background:#1a1a1a;"></div>
+        </div>
+    </div>
+
+    <div class="resizer" id="resizer-left"></div>
+    <div class="viewport-area" id="viewport-container">
+      <svg id="overlay-svg"></svg>
+        <div id="editor-stage">
+            <div style="position: absolute; bottom: -20px; right: 0; color: #666; font-size: 12px;">
+                <span id="preview-res-label">1024x768</span>
+            </div>
+        </div>
+    </div>
+    <div class="resizer" id="resizer-right"></div>
+    <div class="properties" id="prop-panel">
+        <div id="proj-settings" class="hidden prop-section" style="border-bottom:2px solid #00bcd4; max-height:80vh; overflow-y:auto;">
+            <div style="display:flex; justify-content:space-between; margin-bottom:10px;"><strong style="color:#00bcd4;">投影機設定</strong><button onclick="toggleProjSettings()" style="background:none; border:none; color:#888;">✕</button></div>
+            <div class="prop-row"><label>訊號來源</label><select id="inp-proj-source"></select></div>
+            <div class="prop-row" style="align-items:center;">
+                <label style="flex:1;" title="Soft vignette stage mask for alignment">Greyscale mask</label>
+                <input type="checkbox" id="inp-greyscale-mask" style="width:auto;margin:0;cursor:pointer;" onchange="updateGreyscaleMask()" title="Optional soft vignette stage mask">
+            </div>
+            <div class="prop-row" style="align-items:center; gap:8px;">
+                <label style="flex:1;" title="Custom greyscale stage mask image (black hides, white shows)">Stage mask</label>
+                <button class="btn-small" type="button" onclick="document.getElementById('inp-stage-mask-upload').click()">Load…</button>
+                <button class="btn-small" type="button" onclick="clearStageMask()" title="Remove stage mask">Clear</button>
+                <input type="file" id="inp-stage-mask-upload" accept="image/*" style="display:none" onchange="uploadStageMask(this)">
+            </div>
+            <div id="stage-mask-status" style="color:#555; font-size:10px; margin:0 0 8px; line-height:1.35;">No custom stage mask.</div>
+            <div style="color:#555; font-size:10px; margin:4px 0 8px; line-height:1.35;">House warp lives on this surface (non-inset layers). Mark a layer as Inset to keep its own warp.</div>
+
+            <!-- Projector Correction Panel -->
+            <div id="proj-correction-panel" style="border-top:1px solid #333; margin-top:12px; padding-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <strong style="color:#f90; font-size:11px;">⟳ Projector Correction</strong>
+                <button class="btn-small" onclick="resetCorrection()" style="background:#2a1500; color:#f90; border-color:#f90;">Reset</button>
+              </div>
+
+              <div style="color:#555; font-size:10px; margin-bottom:4px; letter-spacing:0.05em;">GEOMETRY — Keystone</div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">V Keystone</label>
+                <input type="range" id="corr-vKeystone" min="-45" max="45" step="0.5" value="0" style="flex:1;" oninput="updateCorrection('vKeystone')">
+                <span id="corr-vKeystone-val" style="color:#aaa; font-size:10px; min-width:32px; text-align:right;">0.0°</span>
+              </div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">H Keystone</label>
+                <input type="range" id="corr-hKeystone" min="-45" max="45" step="0.5" value="0" style="flex:1;" oninput="updateCorrection('hKeystone')">
+                <span id="corr-hKeystone-val" style="color:#aaa; font-size:10px; min-width:32px; text-align:right;">0.0°</span>
+              </div>
+              <div style="text-align:right; margin-bottom:8px;">
+                <button class="btn-small" onclick="applyKeystoneToLayer()" title="Convert keystone angles to Corner Pin on selected layer">Apply to Layer Corners</button>
+              </div>
+
+              <div style="color:#555; font-size:10px; margin-bottom:4px; margin-top:6px; letter-spacing:0.05em;">OUTPUT — Brightness &amp; Gamma</div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">Brightness</label>
+                <input type="range" id="corr-brightness" min="0.1" max="3" step="0.01" value="1" style="flex:1;" oninput="updateCorrection('brightness')">
+                <span id="corr-brightness-val" style="color:#aaa; font-size:10px; min-width:32px; text-align:right;">1.00</span>
+              </div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">Gamma</label>
+                <input type="range" id="corr-gamma" min="0.5" max="3" step="0.01" value="1" style="flex:1;" oninput="updateCorrection('gamma')">
+                <span id="corr-gamma-val" style="color:#aaa; font-size:10px; min-width:32px; text-align:right;">1.00</span>
+              </div>
+
+              <div style="color:#555; font-size:10px; margin-bottom:4px; margin-top:6px; letter-spacing:0.05em;">COLOR BALANCE</div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#f88;">R Gain</label>
+                <input type="range" id="corr-rGain" min="0" max="2" step="0.01" value="1" style="flex:1;" oninput="updateCorrection('rGain')">
+                <span id="corr-rGain-val" style="color:#f88; font-size:10px; min-width:32px; text-align:right;">1.00</span>
+              </div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#8f8;">G Gain</label>
+                <input type="range" id="corr-gGain" min="0" max="2" step="0.01" value="1" style="flex:1;" oninput="updateCorrection('gGain')">
+                <span id="corr-gGain-val" style="color:#8f8; font-size:10px; min-width:32px; text-align:right;">1.00</span>
+              </div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#88f;">B Gain</label>
+                <input type="range" id="corr-bGain" min="0" max="2" step="0.01" value="1" style="flex:1;" oninput="updateCorrection('bGain')">
+                <span id="corr-bGain-val" style="color:#88f; font-size:10px; min-width:32px; text-align:right;">1.00</span>
+              </div>
+
+              <div style="color:#555; font-size:10px; margin-bottom:4px; margin-top:6px; letter-spacing:0.05em;">BLACK LEVEL — Overlap Compensation</div>
+              <div class="prop-row" style="gap:4px;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">Black Lift</label>
+                <input type="range" id="corr-blackLevel" min="0" max="0.15" step="0.001" value="0" style="flex:1;" oninput="updateCorrection('blackLevel')">
+                <span id="corr-blackLevel-val" style="color:#aaa; font-size:10px; min-width:32px; text-align:right;">0.000</span>
+              </div>
+              <div style="color:#444; font-size:10px; margin-top:4px; line-height:1.4;">Lift non-overlap areas to match ambient light bleed in overlap zones.</div>
+
+              <div style="color:#555; font-size:10px; margin-bottom:4px; margin-top:8px; letter-spacing:0.05em;">OVERLAP — Point Mapping (A → B)</div>
+              <div class="prop-row" style="gap:6px; align-items:center;">
+                <label style="font-size:10px; min-width:52px; color:#aaa;">Ref A</label>
+                <select id="corr-map-ref" style="flex:1;"></select>
+                <button class="btn-small" id="btn-open-overlap-map" style="white-space:nowrap;">Map...</button>
+              </div>
+              <div class="prop-row" style="gap:6px; margin-top:4px;">
+                <div id="corr-map-status" style="flex:1; color:#666; font-size:10px; line-height:1.4;">No mapping.</div>
+                <button class="btn-small" id="btn-clear-overlap-map" style="background:#2a1500; color:#f90; border-color:#f90;">Clear</button>
+              </div>
+            </div>
+        </div>
+        <div id="group-props" class="hidden prop-section" style="border-bottom:2px solid #444;">
+            <div style="display:flex; justify-content:space-between; margin-bottom:10px;"><strong>場景設定</strong><div><button class="btn-small" onclick="openCloneDialog('scene')">複製...</button><button onclick="deleteScene()" style="background:#400; color:#faa; border:none;">刪</button></div></div>
+            <div class="prop-row"><label>名稱</label><input type="text" id="inp-scene-name"></div>
+            <div class="prop-row"><label>停留(秒)</label><input type="number" id="inp-scene-dur"></div>
+            <div class="prop-row"><label>轉場</label><select id="inp-scene-trans"><option value="cut">Cut</option><option value="fade">Fade</option></select></div>
+            <div class="prop-row"><label>轉場時間</label><input type="number" id="inp-trans-dur" value="0.5" step="0.1"></div>
+        </div>
+        <div id="layer-props" class="hidden">
+            <div style="display:flex; justify-content:space-between; margin-bottom:15px; flex-wrap:wrap; gap:5px;"><strong>圖層屬性</strong><div><button class="btn-small" onclick="cloneLayerLocal()">複製</button><button class="btn-small" onclick="openCloneDialog('layer')">複製...</button><button onclick="deleteLayer()" style="background:#400; color:#faa; border:none;">刪</button></div></div>
+            <div class="prop-section">
+                <div class="prop-row"><label>名稱</label><input type="text" id="inp-layer-name"></div>
+                <div class="prop-row"><label>顏色</label><input type="color" id="inp-layer-color" style="width:100%;"></div>
+            </div>
+            <div class="prop-section">
+                <div class="prop-row"><span id="lbl-layer-inset" style="width:85px; flex-shrink:0; color:#aaa; font-size:var(--base-font-size);" title="Inset layers keep their own warp; others write house surfaceGeo">Inset</span><input type="checkbox" id="inp-layer-inset" style="width:auto;margin:0;cursor:pointer;" title="Layer warp for insets — off = house surface warp"></div>
+                <div class="prop-row"><label>變形</label><select id="inp-warp-mode"><option value="corner">Corner</option><option value="mesh">Mesh</option><option value="bezier">Bezier</option></select></div>
+                <div id="ui-mesh-tools" class="hidden">
+                    <div class="prop-row"><label>網格</label><select id="inp-grid-size"><option value="2">2x2</option><option value="3">3x3</option><option value="5">5x5</option><option value="8">8x8</option><option value="10">10x10</option><option value="16">16x16</option></select></div>
+                  <div class="prop-row"><span id="lbl-mesh-tri" style="width:85px; flex-shrink:0; color:#aaa; font-size:var(--base-font-size);">三角網格</span><input type="checkbox" id="inp-mesh-tri" style="width:auto;margin:0;cursor:pointer;"></div>
+                    <div class="prop-row"><label id="lbl-soft-drag">軟拖曳</label><input type="checkbox" id="inp-soft-drag" style="width:auto;margin:0;cursor:pointer;"></div>
+                  <div class="prop-row"><span id="lbl-soft-fix-edge" style="width:85px; flex-shrink:0; color:#aaa; font-size:var(--base-font-size);">固定邊緣</span><input type="checkbox" id="inp-soft-fix-edge" style="width:auto;margin:0;cursor:pointer;"></div>
+                    <div class="prop-row"><label id="lbl-influence">影響範圍</label><input type="range" id="inp-mesh-influence" min="0.5" max="3" step="0.1" value="1.0"></div>
+                    <div class="prop-row" style="justify-content:flex-end; gap:8px;"><span style="color:#555;font-size:10px;flex:1;">Shift=軸鎖 • 雙擊=重置點</span><button class="btn-small" onclick="resetMesh()">重置</button></div>
+                </div>
+                <div id="ui-bezier-tools" class="hidden">
+                    <div class="prop-row" style="justify-content:flex-end; gap:8px;"><span style="color:#555;font-size:10px;flex:1;">Shift=軸鎖 • 雙擊=重置控點</span><button class="btn-small" onclick="resetBezier()">重置</button></div>
+                </div>
+                <div class="prop-row" id="ui-rotate-tools">
+                    <span id="lbl-rotate" style="width:85px; flex-shrink:0; color:#aaa; font-size:var(--base-font-size);">旋轉</span>
+                    <div style="display:flex; gap:2px;">
+                        <button class="btn-small" onclick="rotateLayer(-90)" title="-90°">↺90</button>
+                        <button class="btn-small" onclick="rotateLayer(-15)" title="-15°">↺15</button>
+                        <button class="btn-small" onclick="rotateLayer(-1)" title="-1°">↺1°</button>
+                        <button class="btn-small" onclick="rotateLayer(1)" title="+1°">↻1°</button>
+                        <button class="btn-small" onclick="rotateLayer(15)" title="+15°">↻15</button>
+                        <button class="btn-small" onclick="rotateLayer(90)" title="+90°">↻90</button>
+                    </div>
+                </div>
+                <div class="prop-row" id="ui-flip-tools">
+                    <span id="lbl-flip" style="width:85px; flex-shrink:0; color:#aaa; font-size:var(--base-font-size);">翻轉</span>
+                    <div style="display:flex; gap:2px;">
+                        <button class="btn-small" onclick="flipLayer('h')" title="水平翻轉">⇔ 水平</button>
+                        <button class="btn-small" onclick="flipLayer('v')" title="垂直翻轉">⇕ 垂直</button>
+                    </div>
+                </div>
+            </div>
+            <div class="prop-section">
+                <div class="prop-row"><label>訊號源</label><select id="inp-source-type"><option value="url">URL</option><option value="asset">素材庫</option><option value="youtube">YouTube</option><option value="webcam">Webcam</option><option value="screen">Screen</option></select></div>
+                <div id="ui-src-url" class="prop-row"><input type="text" id="inp-src-url" placeholder="URL"></div>
+                <div id="ui-src-asset" class="prop-row hidden"><button id="btn-select-asset" style="width:100%; border:1px dashed #666; padding:10px;">+ 選擇素材</button><div id="curr-asset-info" style="font-size:11px; color:#aaa; margin-top:5px; text-align:center;"></div></div>
+                <div id="ui-src-file" class="prop-row hidden"><input type="file" id="inp-file-upload"></div>
+            </div>
+            <div class="prop-section">
+                <div class="prop-row"><label>遮罩</label><select id="inp-mask-type"><option value="none">None</option><option value="circular">Circle</option><option value="image">Custom</option></select></div>
+                <div id="ui-mask-custom" class="hidden"><div class="prop-row"><button id="btn-open-mask" style="width:100%; background:#444;">Edit Mask</button></div><div class="prop-row"><label>Upload</label><input type="file" id="inp-mask-upload"></div></div>
+                <div class="prop-row"><label>羽化</label><input type="range" id="inp-mask-soft" min="0" max="1" step="0.01"></div>
+            </div>
+            <div class="prop-section"><div class="prop-row"><label>透明度</label><input type="range" id="inp-opacity" min="0" max="1" step="0.01"></div><div class="prop-row"><label>混合</label><select id="inp-blend"><option value="Normal">Normal</option><option value="Add">Add</option><option value="Screen">Screen</option><option value="Multiply">Multiply</option></select></div></div>
+            <div class="prop-section" id="ui-crop-section">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;">
+                    <span style="color:#aaa; font-size:11px; font-weight:bold; letter-spacing:0.05em;">SOURCE CROP</span>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                        <input type="checkbox" id="inp-crop-enabled" style="width:auto; margin:0; cursor:pointer;" onchange="updateData('crop')">
+                        <button class="btn-small" onclick="openCropEditor()">✂ Edit</button>
+                    </div>
+                </div>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px;">
+                    <div class="prop-row"><label style="font-size:10px; min-width:14px; color:#aaa;">L%</label><input type="number" id="inp-crop-l" min="0" max="99" step="0.1" value="0" oninput="updateCropInputs()"></div>
+                    <div class="prop-row"><label style="font-size:10px; min-width:14px; color:#aaa;">R%</label><input type="number" id="inp-crop-r" min="0" max="99" step="0.1" value="0" oninput="updateCropInputs()"></div>
+                    <div class="prop-row"><label style="font-size:10px; min-width:14px; color:#aaa;">T%</label><input type="number" id="inp-crop-t" min="0" max="99" step="0.1" value="0" oninput="updateCropInputs()"></div>
+                    <div class="prop-row"><label style="font-size:10px; min-width:14px; color:#aaa;">B%</label><input type="number" id="inp-crop-b" min="0" max="99" step="0.1" value="0" oninput="updateCropInputs()"></div>
+                </div>
+            </div>
+        </div>
+        <div id="no-selection" style="text-align:center; margin-top:50px; color:#555">Select Scene / Layer</div>
+    </div>
+</div>
+
+<div id="asset-picker-modal" class="hidden modal-overlay"><div class="mask-editor-container" style="max-width: 600px; max-height: 80vh; display:flex; flex-direction:column;"><h3 style="margin-top:0; color:#00bcd4;">選擇素材</h3><div class="list-container asset-grid" id="picker-grid" style="overflow-y:auto; flex:1; min-height:300px; background:#111; padding:10px;"></div><div style="display:flex; justify-content: flex-end; gap:10px; margin-top:10px;"><button class="tool-btn" onclick="document.getElementById('asset-picker-modal').classList.add('hidden')">取消</button></div></div></div>
+<div id="clone-modal" class="hidden modal-overlay"><div class="mask-editor-container" style="max-width: 400px;"><h3 style="margin-top:0; color:#00bcd4;">複製設定</h3><div class="prop-row"><label>目標投影機</label><select id="clone-target-proj" onchange="updateCloneTargetUI()"></select></div><div class="prop-row" id="clone-target-scene-row"><label>目標場景</label><select id="clone-target-scene"></select></div><div style="display:flex; justify-content: flex-end; gap:10px; margin-top:20px;"><button class="tool-btn" onclick="closeCloneDialog()">取消</button><button class="tool-btn active" onclick="executeClone()">確認複製</button></div></div></div>
+<div id="mask-modal" class="hidden modal-overlay"><div class="mask-editor-container mask-container"><h3 style="margin:0; color:#ccc;">遮罩編輯器</h3><div class="mask-toolbar"><button class="tool-btn active" id="btn-brush">⚪ 畫筆</button><button class="tool-btn" id="btn-eraser">⚫ 橡皮擦</button><div style="flex:1"></div><label>筆刷: <input type="range" id="brush-size" min="5" max="100" value="30"></label><button class="tool-btn" style="background:#400; border-color:#600;" onclick="clearMask()">清除</button></div><canvas id="mask-canvas" width="800" height="450"></canvas><div style="display:flex; justify-content: flex-end; gap:10px;"><button class="tool-btn" onclick="closeMaskEditor()">取消</button><button class="tool-btn active" onclick="saveMask()">儲存</button></div></div></div>
+
+<div id="overlap-map-modal" class="hidden modal-overlay">
+  <div class="mask-editor-container" style="max-width: 920px; max-height: 90vh; overflow-y: auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h3 style="margin:0; color:#f90;">Overlap Point Mapping (A → B)</h3>
+      <button onclick="closeOverlapMapEditor()" style="background:none; border:none; color:#888; font-size:18px; cursor:pointer;">✕</button>
+    </div>
+    <div style="color:#777; font-size:11px; line-height:1.5;">
+      Step 1: Click a point in Projector A (reference). Step 2: Click the corresponding point in Projector B. Repeat at least 4 pairs.
+    </div>
+    <div style="display:flex; gap:12px; flex-wrap:wrap;">
+      <div style="flex:1; min-width:280px;">
+        <div id="overlap-map-title-a" style="color:#00bcd4; font-size:12px; margin-bottom:5px;">Projector A</div>
+        <div id="overlap-map-a" style="position:relative; height:220px; border:1px solid #00bcd4; border-radius:4px; background: repeating-linear-gradient(0deg,#121212,#121212 19px,#1d1d1d 20px), repeating-linear-gradient(90deg,#121212,#121212 19px,#1d1d1d 20px); cursor:crosshair;"></div>
+      </div>
+      <div style="flex:1; min-width:280px;">
+        <div id="overlap-map-title-b" style="color:#f90; font-size:12px; margin-bottom:5px;">Projector B</div>
+        <div id="overlap-map-b" style="position:relative; height:220px; border:1px solid #f90; border-radius:4px; background: repeating-linear-gradient(0deg,#121212,#121212 19px,#1d1d1d 20px), repeating-linear-gradient(90deg,#121212,#121212 19px,#1d1d1d 20px); cursor:crosshair;"></div>
+      </div>
+    </div>
+    <div id="overlap-map-hint" style="color:#666; font-size:11px;">Waiting for Projector A point...</div>
+    <div id="overlap-map-pairs" style="max-height:180px; overflow-y:auto; border:1px solid #333; border-radius:4px; padding:8px; background:#161616;"></div>
+    <div style="display:flex; justify-content:space-between; gap:10px;">
+      <div style="display:flex; gap:8px;">
+        <button class="btn-small" onclick="removeLastOverlapPair()">Remove Last</button>
+        <button class="btn-small" onclick="resetOverlapPairs()">Reset Points</button>
+      </div>
+      <div style="display:flex; gap:10px;">
+        <button class="tool-btn" onclick="closeOverlapMapEditor()">Cancel</button>
+        <button class="tool-btn active" onclick="saveOverlapMapEditor()">Save Mapping</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="vp-modal" class="hidden modal-overlay">
+  <div class="mask-editor-container" style="max-width:680px; width:680px; max-height:90vh; overflow-y:auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+      <h3 style="margin:0; color:#00bcd4;">🖥️ Virtual Projector Config</h3>
+      <button onclick="closeVPModal()" style="background:none; border:none; color:#888; font-size:18px; cursor:pointer;">✕</button>
+    </div>
+    <div class="prop-row" style="margin-bottom:12px;">
+      <label style="min-width:60px;">Name</label>
+      <input type="text" id="vp-name-input" placeholder="Virtual Projector 1" style="flex:1;">
+    </div>
+    <div class="prop-row" style="margin-bottom:12px; align-items:center;">
+      <label style="min-width:60px;" title="Optional greyscale stage mask for alignment">Greyscale</label>
+      <input type="checkbox" id="vp-greyscale-mask" style="width:auto;margin:0;cursor:pointer;" title="Optional greyscale stage mask on this VP">
+    </div>
+    <div style="margin-bottom:12px;">
+      <div style="color:#666; font-size:11px; margin-bottom:6px;">Drag projectors to arrange — edges snap together (like Windows Display Settings)</div>
+      <div id="vp-layout-canvas" style="position:relative; background:#111; height:200px; border:1px solid #333; border-radius:4px; overflow:hidden; user-select:none;"></div>
+      <div style="color:#555; font-size:11px; margin-top:6px; text-align:right;">Total resolution: <span id="vp-total-res-display" style="color:#aaa;">0 × 0</span></div>
+    </div>
+    <div style="margin-bottom:12px;">
+      <div style="color:#aaa; font-size:12px; font-weight:bold; margin-bottom:8px; border-bottom:1px solid #333; padding-bottom:4px;">Member Projectors</div>
+      <div id="vp-member-table"></div>
+      <div style="display:flex; gap:8px; margin-top:8px; align-items:center;">
+        <select id="vp-add-proj-sel" style="flex:1;"></select>
+        <button class="btn-small" onclick="addVPMember()">+ Add</button>
+        <button class="btn-small" style="background:#2a1800;color:#f90;border-color:#f90;" onclick="autoBlendAll()" title="Auto-set edge blend for all overlapping projectors">⬡ Auto Blend All</button>
+      </div>
+      <div style="margin-top:8px; display:flex; align-items:center; gap:8px;">
+        <input type="checkbox" id="vp-soft-bind" style="width:auto;margin:0;cursor:pointer;" title="Keep soft-edge blends locked to overlap when members move">
+        <label for="vp-soft-bind" style="color:#aaa; font-size:11px; cursor:pointer;">Soft bind edges (re-auto blend when members move)</label>
+      </div>
+      <div style="margin-top:8px; padding:6px 8px; background:#111; border-radius:4px; border-left:3px solid rgba(255,160,0,0.6);">
+        <span style="color:#888; font-size:10px;">⬡ Orange zones = overlap areas (curved screen edge blend). Set Blend(px) / γ per projector edge, or click <b style="color:#f90;">Auto</b> / <b style="color:#f90;">Auto Blend All</b> to auto-fill from overlap size.</span>
+      </div>
+    </div>
+    <div style="display:flex; justify-content:space-between; margin-top:15px; padding-top:12px; border-top:1px solid #333;">
+      <button class="btn-small" onclick="deleteVirtualProjector()" style="background:#400; color:#faa; border-color:#600;" id="btn-delete-vp">Delete VP</button>
+      <div style="display:flex; gap:10px;">
+        <button class="tool-btn" onclick="closeVPModal()">Cancel</button>
+        <button class="tool-btn active" onclick="saveVPConfig()">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="crop-editor-modal" class="hidden modal-overlay">
+  <div class="mask-editor-container" style="max-width:720px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <h3 style="margin:0; color:#00bcd4;">✂ Source Crop Editor</h3>
+      <button class="tool-btn" onclick="closeCropEditor()">✕</button>
+    </div>
+    <div style="position:relative; user-select:none;">
+      <canvas id="crop-editor-canvas" style="display:block; width:100%; background:#111; border:1px solid #333; border-radius:4px; cursor:crosshair;"></canvas>
+    </div>
+    <div style="display:grid; grid-template-columns:1fr 1fr 1fr 1fr; gap:8px; margin-top:12px;">
+      <div style="text-align:center;"><div style="color:#666; font-size:10px; margin-bottom:2px;">LEFT %</div><input type="number" id="crop-ed-l" min="0" max="99" step="0.1" style="width:100%; text-align:center;" oninput="updateCropFromEditorInputs()"></div>
+      <div style="text-align:center;"><div style="color:#666; font-size:10px; margin-bottom:2px;">RIGHT %</div><input type="number" id="crop-ed-r" min="0" max="99" step="0.1" style="width:100%; text-align:center;" oninput="updateCropFromEditorInputs()"></div>
+      <div style="text-align:center;"><div style="color:#666; font-size:10px; margin-bottom:2px;">TOP %</div><input type="number" id="crop-ed-t" min="0" max="99" step="0.1" style="width:100%; text-align:center;" oninput="updateCropFromEditorInputs()"></div>
+      <div style="text-align:center;"><div style="color:#666; font-size:10px; margin-bottom:2px;">BOTTOM %</div><input type="number" id="crop-ed-b" min="0" max="99" step="0.1" style="width:100%; text-align:center;" oninput="updateCropFromEditorInputs()"></div>
+    </div>
+    <div style="display:flex; justify-content:space-between; margin-top:15px;">
+      <button class="btn-small" onclick="resetCropEditor()">Reset</button>
+      <div style="display:flex; gap:8px;">
+        <button class="tool-btn" onclick="closeCropEditor()">Cancel</button>
+        <button class="tool-btn active" onclick="saveCropEditor()">Apply</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="split-crop-modal" class="hidden modal-overlay">
+  <div class="mask-editor-container" style="max-width:960px; max-height:90vh; overflow-y:auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <h3 style="margin:0; color:#00bcd4;">⊞ Split to Projectors</h3>
+      <button class="tool-btn" onclick="closeSplitCropDialog()">✕</button>
+    </div>
+    <div style="display:flex; gap:4px; margin-bottom:12px; border-bottom:1px solid #333; padding-bottom:8px;">
+      <button id="split-tab-grid" class="btn-small active" onclick="setSplitMode('grid')">Grid Split</button>
+      <button id="split-tab-free" class="btn-small" onclick="setSplitMode('free')">Free Draw</button>
+    </div>
+    <div id="split-grid-controls" style="display:flex; gap:12px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
+      <span style="color:#aaa; font-size:11px;">Cols:</span>
+      <input type="number" id="split-grid-cols" min="1" max="8" value="2" style="width:48px;">
+      <span style="color:#aaa; font-size:11px;">Rows:</span>
+      <input type="number" id="split-grid-rows" min="1" max="8" value="2" style="width:48px;">
+      <button class="btn-small" onclick="applySplitGrid()">Generate Grid</button>
+    </div>
+    <div id="split-free-controls" style="display:none; margin-bottom:10px;">
+      <span style="color:#666; font-size:11px;">Drag on the preview to draw crop regions.</span>
+      <button class="btn-small" style="margin-left:8px;" onclick="clearSplitRegions()">Clear All</button>
+    </div>
+    <div style="display:flex; gap:16px; flex-wrap:wrap;">
+      <div style="flex:1; min-width:280px;">
+        <div style="color:#555; font-size:10px; margin-bottom:4px;">Source preview — drag to draw regions (Free Draw mode)</div>
+        <canvas id="split-canvas" style="display:block; width:100%; background:#111; border:1px solid #333; border-radius:4px; cursor:crosshair;"></canvas>
+      </div>
+      <div style="width:220px; flex-shrink:0;">
+        <div style="color:#aaa; font-size:11px; font-weight:bold; margin-bottom:6px;">Regions</div>
+        <div id="split-region-list" style="max-height:260px; overflow-y:auto;"></div>
+        <button class="btn-small" style="width:100%; margin-top:8px;" onclick="clearSplitRegions()">Clear All</button>
+      </div>
+    </div>
+    <div style="margin-top:12px; padding:10px; background:#141414; border-radius:4px; border:1px solid #333;">
+      <div style="color:#aaa; font-size:11px; font-weight:bold; margin-bottom:8px;">Source</div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="split-source-type" style="min-width:90px;" onchange="updateSplitSourceUI()">
+          <option value="url">URL / Image</option>
+          <option value="asset">Asset Library</option>
+          <option value="screen">Screen Capture</option>
+          <option value="webcam">Webcam</option>
+        </select>
+        <input type="text" id="split-src-url" placeholder="Image or video URL" style="flex:1; min-width:120px;">
+        <button class="btn-small" id="split-asset-btn" style="display:none;" onclick="openSplitAssetPicker()">Select Asset</button>
+        <span id="split-asset-info" style="font-size:11px; color:#aaa; display:none;"></span>
+        <span id="split-live-note" style="font-size:11px; color:#f90; display:none;">Live source — no preview available. Define regions then Apply.</span>
+        <button class="btn-small" id="split-preview-btn" onclick="previewSplitSource()">Preview</button>
+      </div>
+    </div>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:15px;">
+      <span id="split-status" style="color:#666; font-size:11px;"></span>
+      <div style="display:flex; gap:8px;">
+        <button class="tool-btn" onclick="closeSplitCropDialog()">Cancel</button>
+        <button class="tool-btn active" onclick="applySplitToProjectors()">Apply Split</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vendor/jszip.min.js"></script>
+<script src="bridge.js"></script>
+<script src="js/helpers.js"></script>
+<script src="js/state.js"></script>
+<script src="js/logic.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/editor.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>

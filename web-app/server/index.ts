@@ -224,6 +224,16 @@ export async function startServer(options: { port: number; host: string; dataDir
     res.json({ ok: true })
   })
 
+  app.patch('/api/media/:id', (req, res) => {
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : ''
+    const renamed = hub.renameMedia(req.params.id, fileName, clientIdOf(req))
+    if ('error' in renamed) {
+      res.status(400).json({ error: renamed.error })
+      return
+    }
+    res.json({ ok: true, id: renamed.asset.id, fileName: renamed.asset.fileName, url: renamed.asset.src })
+  })
+
   app.get('/media/:projectId/:file', (req, res, next) => {
     const dir = hub.mediaDirOf(req.params.projectId)
     const name = path.basename(req.params.file)
@@ -247,11 +257,15 @@ export async function startServer(options: { port: number; host: string; dataDir
     mediaStatic(req, res, next)
   })
 
+  app.get(['/map', '/map/'], (_req, res) => {
+    res.redirect(302, '/map/index.html')
+  })
+
   const distDir = path.join(rootDir, 'dist')
   const indexHtml = path.join(distDir, 'index.html')
   if (fs.existsSync(indexHtml)) {
     app.use(express.static(distDir))
-    app.get(/^(?!\/api|\/media|\/ws).*/, (_req, res) => {
+    app.get(/^(?!\/api|\/media|\/ws|\/map(?:\/|$)).*/, (_req, res) => {
       res.sendFile(indexHtml)
     })
   }
@@ -314,7 +328,7 @@ async function importUpload(hub: Hub, req: express.Request, res: express.Respons
   const prepared = hub.prepareImport()
   try {
     const raw = await readImport(file.path, file.originalname, prepared.mediaDir)
-    const info = hub.finishImport(prepared.id, raw, clientIdOf(req))
+    const info = hub.finishImport(prepared.id, raw.show, clientIdOf(req), raw.map)
     res.json(info)
   } catch (err) {
     hub.abortImport(prepared.id)
@@ -326,7 +340,7 @@ async function importUpload(hub: Hub, req: express.Request, res: express.Respons
   }
 }
 
-async function readImport(filePath: string, originalName: string, mediaDir: string): Promise<unknown> {
+async function readImport(filePath: string, originalName: string, mediaDir: string): Promise<{ show: unknown; map: unknown | null }> {
   const header = Buffer.alloc(4)
   const handle = await fs.promises.open(filePath, 'r')
   try {
@@ -336,13 +350,15 @@ async function readImport(filePath: string, originalName: string, mediaDir: stri
   }
   const zip = header[0] === 0x50 && header[1] === 0x4b
   if (zip) {
-    const bytes = await extractProjectZip(filePath, mediaDir)
-    return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+    const extracted = await extractProjectZip(filePath, mediaDir)
+    const show = JSON.parse(extracted.project.toString('utf8').replace(/^\uFEFF/, '')) as unknown
+    const map = extracted.map ? (JSON.parse(extracted.map.toString('utf8').replace(/^\uFEFF/, '')) as unknown) : null
+    return { show, map }
   }
   const ext = path.extname(originalName).toLowerCase()
   if (ext === '.json' || header[0] === 0x7b || (header[0] === 0xef && header[1] === 0xbb)) {
     const text = await fs.promises.readFile(filePath, 'utf8')
-    return JSON.parse(text.replace(/^\uFEFF/, ''))
+    return { show: JSON.parse(text.replace(/^\uFEFF/, '')) as unknown, map: null }
   }
   throw new Error('This file is not a PLab project')
 }

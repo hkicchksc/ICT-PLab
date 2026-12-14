@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { outputKindOf, type OutputDef, type OutputKind, type ServerMessage } from '@shared/protocol'
 import { LangSwitch, t, useI18n } from '../i18n'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
+import { MapOutput } from './map-stage'
 import { OutputPlayer } from './player'
 
 interface Readout {
@@ -21,12 +22,13 @@ function readoutLine(readout: Readout): { text: string; warn: boolean } {
   return { text: t('Waiting for GO'), warn: false }
 }
 
-type StageMode = 'pending' | 'screen' | 'device' | 'missing'
+type StageMode = 'pending' | 'screen' | 'map' | 'device' | 'missing'
 
 export function OutputApp({ outputId, projectId }: { outputId: string; projectId?: string | null }) {
   const { locale } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
   const playerRef = useRef<OutputPlayer | null>(null)
+  const mapRef = useRef<MapOutput | null>(null)
   const [unlocked, setUnlocked] = useState(false)
   const [status, setStatus] = useState<SocketStatus>('connecting')
   const [known, setKnown] = useState(true)
@@ -42,6 +44,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
     const root = rootRef.current
     if (!root) return
     let player: OutputPlayer | null = null
+    let mapStage: MapOutput | null = null
     let modeNow: StageMode = 'pending'
     const queued: ServerMessage[] = []
     let seq = 0
@@ -56,6 +59,51 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
       )
       playerRef.current = player
       return player
+    }
+
+    const ensureMap = () => {
+      if (mapStage) return mapStage
+      mapStage = new MapOutput(root, (skewMs) => setReadout({ kind: 'fired', skewMs }))
+      mapRef.current = mapStage
+      return mapStage
+    }
+
+    const handleMap = (msg: ServerMessage) => {
+      const current = mapStage
+      if (!current || !sock) return
+      if (msg.type === 'clock') {
+        current.clock.note(msg.clientSent, msg.serverRecv, msg.serverSent, Date.now())
+        setClock(current.clock.info())
+        return
+      }
+      if (msg.type === 'arm') {
+        void current.arm().then((result) => {
+          if (result === 'stale' || !msg.cueId) return
+          sock?.send({ type: 'armStatus', cueId: msg.cueId, outputId, ready: result === 'ready' })
+        })
+        return
+      }
+      if (msg.type === 'fire') {
+        current.scheduleFire(msg.goAt, msg.mapSlice)
+        return
+      }
+      if (msg.type === 'sync') {
+        current.applyNow(msg.mapSlice)
+        setReadout(msg.mapSlice ? { kind: 'catchup' } : { kind: 'clear' })
+        return
+      }
+      if (msg.type === 'preview') {
+        current.applyNow(msg.mapSlice)
+        return
+      }
+      if (msg.type === 'fadeOut') {
+        setReadout({ kind: 'fade' })
+        return
+      }
+      if (msg.type === 'panic') {
+        current.panic()
+        setReadout({ kind: 'panic' })
+      }
     }
 
     const handle = (msg: ServerMessage) => {
@@ -104,6 +152,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
         setStatus(next)
         if (next === 'open') {
           player?.clock.reset()
+          mapStage?.clock.reset()
           sock?.send({ type: 'clock', seq: ++seq, clientSent: Date.now() })
         }
       },
@@ -120,6 +169,17 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
           setKnown(true)
           setOutputName(output.name)
           const kind = outputKindOf(output)
+          if (kind === 'map') {
+            const first = modeNow !== 'map'
+            modeNow = 'map'
+            setMode('map')
+            ensureMap()
+            if (first) {
+              for (const item of queued) handleMap(item)
+              queued.length = 0
+            }
+            return
+          }
           if (kind !== 'screen') {
             modeNow = 'device'
             setDeviceKind(kind)
@@ -142,17 +202,21 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
           return
         }
         if (modeNow === 'screen') handle(msg)
+        if (modeNow === 'map') handleMap(msg)
       },
     })
     const timer = window.setInterval(() => {
       sock?.send({ type: 'clock', seq: ++seq, clientSent: Date.now() })
-      if (player) setClock(player.clock.info())
+      const active = player ?? mapStage
+      if (active) setClock(active.clock.info())
     }, 1000)
     return () => {
       window.clearInterval(timer)
       sock?.close()
       player?.destroy()
+      mapStage?.destroy()
       playerRef.current = null
+      mapRef.current = null
     }
   }, [outputId, projectId])
 
@@ -174,20 +238,21 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
   return (
     <div className="output-app">
       <div className="stage-root" ref={rootRef} />
-      {showDebug && mode === 'screen' && (
+      {showDebug && (mode === 'screen' || mode === 'map') && (
         <div className={line.warn ? 'debug-readout warn' : 'debug-readout'}>
           <div>{outputName}</div>
           <div>{line.text}</div>
           <div>{clock.ready ? t('rtt {rtt} ms · offset {offset} ms', { rtt: clock.rttMs ?? '—', offset: clock.offsetMs ?? '—' }) : t('clock waiting')}</div>
         </div>
       )}
-      {status !== 'open' && known && unlocked && mode === 'screen' && <div className="link-banner">{linkText}</div>}
-      {mode === 'screen' && known && !unlocked && (
+      {status !== 'open' && known && unlocked && (mode === 'screen' || mode === 'map') && <div className="link-banner">{linkText}</div>}
+      {(mode === 'screen' || mode === 'map') && known && !unlocked && (
         <button
           className="unlock"
           type="button"
           onClick={() => {
             playerRef.current?.unlock()
+            mapRef.current?.unlock()
             setUnlocked(true)
           }}
         >
@@ -231,7 +296,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
           </a>
         </div>
       )}
-      {(mode !== 'screen' || !unlocked) && (
+      {((mode !== 'screen' && mode !== 'map') || !unlocked) && (
         <div className="output-lang">
           <LangSwitch />
         </div>

@@ -405,9 +405,11 @@ async function checkArchive(): Promise<void> {
     const show = { format: 'synclab-project', version: 1, show: { name: 'Packed', outputs: [], cues: [], library: [] } }
     const zipPath = path.join(dir, 'packed.synclab.zip')
     const out = createWriteStream(zipPath)
+    const mapDoc = { assets: [], projectors: { '1': { name: 'A' } }, virtualProjectors: {} }
     await writeZip(out, [
       { name: 'synclab-project.json', data: Buffer.from(JSON.stringify(show)) },
       { name: 'media/dot.png', filePath: path.join(media, 'dot.png') },
+      { name: 'map.json', data: Buffer.from(JSON.stringify(mapDoc)) },
     ])
     await new Promise<void>((resolve, reject) => {
       out.on('error', reject)
@@ -415,9 +417,11 @@ async function checkArchive(): Promise<void> {
     })
     const extracted = path.join(dir, 'out')
     await mkdir(extracted)
-    const json = JSON.parse((await extractProjectZip(zipPath, extracted)).toString('utf8')) as { show: { name: string } }
+    const unpacked = await extractProjectZip(zipPath, extracted)
+    const json = JSON.parse(unpacked.project.toString('utf8')) as { show: { name: string } }
     assert.equal(json.show.name, 'Packed')
     assert.deepEqual(await readFile(path.join(extracted, 'dot.png')), png)
+    assert.equal(JSON.parse(unpacked.map?.toString('utf8') ?? '{}').projectors['1'].name, 'A')
     console.log('project zip round-trip ok')
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -469,12 +473,267 @@ async function checkProjects(): Promise<void> {
   }
 }
 
+function near(actual: number | undefined, expected: number, label: string): void {
+  assert.equal(typeof actual, 'number', label)
+  assert.ok(Math.abs((actual ?? Number.NaN) - expected) < 1e-6, `${label} ${actual} vs ${expected}`)
+}
+
+async function checkMap(): Promise<void> {
+  assert.deepEqual(parseClientMessage({ type: 'addAction', cueId: 'cue-next', kind: 'map' }), {
+    type: 'addAction',
+    cueId: 'cue-next',
+    outputId: '',
+    kind: 'map',
+  })
+  assert.equal(parseClientMessage({ type: 'saveMap', map: [], preview: false }), null)
+  const dir = await mkdtemp(path.join(tmpdir(), 'synclab-map-'))
+  let server: RunningServer | null = null
+  const peers: Peer[] = []
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir, oscListen: 0 })
+    const ctl = new Peer(server.port)
+    const mapper = new Peer(server.port)
+    const screen = new Peer(server.port)
+    peers.push(ctl, mapper, screen)
+    for (const peer of peers) await peer.open()
+    ctl.send({ type: 'hello', role: 'controller', name: 'Ada', clientId: 'ada-map' })
+    mapper.send({ type: 'hello', role: 'mapper' })
+    screen.send({ type: 'hello', role: 'output', outputId: 'stage-left' })
+    await mapper.until('mapper hello', () => mapper.messages.some((msg) => msg.type === 'map' && msg.revision >= 1))
+    const projectId = await (async () => {
+      await ctl.until('controller', () => !!ctl.latestState()?.live.activeProjectId)
+      return ctl.latestState()?.live.activeProjectId ?? ''
+    })()
+    const map = {
+      assets: [],
+      projectors: {
+        p1: {
+          name: 'Left',
+          resolution: { w: 1000, h: 500 },
+          groups: [{ id: 'scene-a', name: 'Solo', layers: [{ id: 'layer-a', src: 'grid' }], transition: 'cut', transDuration: 0 }],
+          activeGroupId: 'scene-a',
+        },
+        p2: {
+          name: 'Right',
+          resolution: { w: 1000, h: 500 },
+          groups: [{ id: 'scene-b', name: 'Other', layers: [], transition: 'cut', transDuration: 0 }],
+          activeGroupId: 'scene-b',
+        },
+      },
+      virtualProjectors: {
+        VP1: {
+          name: 'Both',
+          members: [
+            { projId: 'p1', x: 0, y: 0, blend: { left: 100, right: 0, top: 0, bottom: 0, gamma: 2 } },
+            { projId: 'p2', x: 800, y: 0, blend: { left: 200, right: 0, top: 0, bottom: 0, gamma: 1.5 } },
+          ],
+          groups: [{ id: 'scene-vp', name: 'Blend', layers: [{ id: 'layer-vp', src: 'wide' }], transition: 'fade', transDuration: 0.5 }],
+          activeGroupId: 'scene-vp',
+          greyscaleMask: true,
+          surfaceGeo: {
+            warpMode: 'corner',
+            corners: {
+              topLeft: { x: -0.9, y: 0.9 },
+              topRight: { x: 0.9, y: 0.9 },
+              bottomLeft: { x: -0.9, y: -0.9 },
+              bottomRight: { x: 0.9, y: -0.9 },
+            },
+          },
+        },
+      },
+    }
+    ctl.send({ type: 'saveMap', map, preview: false })
+    await ctl.until('map outputs', () => (ctl.latestState()?.show.outputs.filter((output) => output.kind === 'map').length ?? 0) === 2)
+    const savedState = ctl.latestState()
+    assert.ok(savedState)
+    assert.equal(JSON.stringify(savedState.live).includes('layer-vp'), false)
+    assert.equal(savedState.live.surfaces.find((surface) => surface.id === 'VP1')?.kind, 'vp')
+    assert.ok(savedState.live.surfaces.find((surface) => surface.id === 'p1')?.scenes.some((scene) => scene.id === 'scene-a'))
+    const leftOut = savedState.show.outputs.find((output) => output.kind === 'map' && output.name === 'Left')
+    const rightOut = savedState.show.outputs.find((output) => output.kind === 'map' && output.name === 'Right')
+    assert.ok(leftOut && rightOut)
+    assert.ok(savedState.show.outputs.some((output) => output.id === 'stage-left' && output.kind === 'screen'))
+    const mapPath = path.join(dir, 'projects', projectId, 'map.json')
+    const onDisk = JSON.parse(await readFile(mapPath, 'utf8')) as { projectors: { p1: { outputId: string }; p2: { outputId: string } } }
+    assert.equal(onDisk.projectors.p1.outputId, leftOut.id)
+    assert.equal(onDisk.projectors.p2.outputId, rightOut.id)
+    const exported = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/export`)
+    assert.equal(exported.status, 200)
+    const zipPath = path.join(dir, 'export.synclab.zip')
+    await writeFile(zipPath, Buffer.from(await exported.arrayBuffer()))
+    const unzipped = path.join(dir, 'unzipped')
+    await mkdir(unzipped)
+    const bundle = await extractProjectZip(zipPath, unzipped)
+    const zippedMap = JSON.parse(bundle.map?.toString('utf8') ?? '{}') as { virtualProjectors: { VP1?: { name: string } } }
+    assert.equal(zippedMap.virtualProjectors.VP1?.name, 'Both')
+
+    const left = new Peer(server.port)
+    const right = new Peer(server.port)
+    peers.push(left, right)
+    await left.open()
+    await right.open()
+    left.send({ type: 'hello', role: 'output', outputId: leftOut.id, projectId })
+    right.send({ type: 'hello', role: 'output', outputId: rightOut.id, projectId })
+    await ctl.until('projectors joined', () => clients(ctl, leftOut.id) === 1 && clients(ctl, rightOut.id) === 1)
+
+    ctl.send({ type: 'addCue' })
+    await ctl.until('map cue', () => ctl.latestState()?.show.cues.some((cue) => cue.name === 'New cue') ?? false)
+    const mapCue = ctl.latestState()?.show.cues.find((cue) => cue.name === 'New cue')
+    assert.ok(mapCue)
+    ctl.send({ type: 'updateCue', cueId: mapCue.id, name: 'Blend' })
+    await ctl.until('blend name', () => ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.name === 'Blend')
+    ctl.send({ type: 'addAction', cueId: mapCue.id, outputId: '', kind: 'map' })
+    await ctl.until('map action', () => ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.actions.some((action) => action.kind === 'map') ?? false)
+    const mapAction = ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.actions.find((action) => action.kind === 'map')
+    assert.ok(mapAction)
+    assert.equal(mapAction.outputId, '')
+    ctl.send({ type: 'updateAction', cueId: mapCue.id, actionId: mapAction.id, patch: { surfaceId: 'VP1', sceneId: 'scene-vp' } })
+    ctl.send({ type: 'addCue' })
+    await ctl.until('screen cue', () => ctl.latestState()?.show.cues.some((cue) => cue.id !== mapCue.id && cue.name === 'New cue') ?? false)
+    const screenCue = ctl.latestState()?.show.cues.find((cue) => cue.id !== mapCue.id && cue.name === 'New cue')
+    assert.ok(screenCue)
+    ctl.send({ type: 'updateCue', cueId: screenCue.id, name: 'House' })
+    ctl.send({ type: 'addAction', cueId: screenCue.id, outputId: leftOut.id, kind: 'blackout' })
+    ctl.send({ type: 'addAction', cueId: screenCue.id, outputId: 'stage-left', kind: 'blackout' })
+    await ctl.until('house blackout', () => {
+      const cue = ctl.latestState()?.show.cues.find((item) => item.id === screenCue.id)
+      return !!cue && cue.actions.some((action) => action.outputId === 'stage-left' && action.kind === 'blackout') && !cue.actions.some((action) => action.outputId === leftOut.id)
+    })
+    ctl.send({ type: 'setStandby', cueId: mapCue.id })
+    await left.until('arm slice', () => {
+      const arm = [...left.messages].reverse().find((msg) => msg.type === 'arm')
+      return arm?.type === 'arm' && arm.mapSlice?.surfaceId === 'VP1' && arm.mapSlice.cropOffset?.left === -1
+    })
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'go', cueId: mapCue.id })
+    await left.until('left fire', () => left.since('fire').length === 1)
+    await right.until('right fire', () => right.since('fire').length === 1)
+    const leftFire = left.since('fire')[0]
+    const rightFire = right.since('fire')[0]
+    assert.equal(leftFire.type, 'fire')
+    assert.equal(rightFire.type, 'fire')
+    assert.equal(leftFire.type === 'fire' && leftFire.mapSlice?.projectorId, 'p1')
+    assert.equal(rightFire.type === 'fire' && rightFire.mapSlice?.projectorId, 'p2')
+    if (leftFire.type === 'fire' && rightFire.type === 'fire') {
+      near(leftFire.mapSlice?.cropOffset?.left, -1, 'p1 left')
+      near(leftFire.mapSlice?.cropOffset?.right, 1 / 9, 'p1 right')
+      near(leftFire.mapSlice?.cropOffset?.top, 1, 'p1 top')
+      near(leftFire.mapSlice?.cropOffset?.bottom, -1, 'p1 bottom')
+      near(leftFire.mapSlice?.edgeBlend?.left, 0.1, 'p1 blend')
+      near(leftFire.mapSlice?.edgeBlend?.gamma, 2, 'p1 blend gamma')
+      near(rightFire.mapSlice?.cropOffset?.left, -1 / 9, 'p2 left')
+      near(rightFire.mapSlice?.cropOffset?.right, 1, 'p2 right')
+      near(rightFire.mapSlice?.edgeBlend?.left, 0.2, 'p2 blend')
+      near(rightFire.mapSlice?.edgeBlend?.gamma, 1.5, 'p2 blend gamma')
+      assert.equal(leftFire.mapSlice?.greyscaleMask, true)
+      assert.equal(leftFire.mapSlice?.transition?.type, 'fade')
+      assert.equal(leftFire.mapSlice?.transition?.duration, 0.5)
+      assert.equal((leftFire.mapSlice?.layers[0] as { src?: string } | undefined)?.src, 'wide')
+      const houseCorners = (leftFire.mapSlice?.layers[0] as { corners?: { topLeft?: { x: number } } } | undefined)?.corners
+      near(houseCorners?.topLeft?.x, -0.9, 'surfaceGeo corners')
+    }
+    await ctl.until('map look', () => ctl.latestState()?.live.looks[leftOut.id]?.map?.sceneId === 'scene-vp')
+    const standby = ctl.latestState()?.live.standbyCueId
+    const looks = JSON.stringify(ctl.latestState()?.live.looks)
+    const previewDoc = JSON.parse(await readFile(mapPath, 'utf8')) as typeof map
+    previewDoc.virtualProjectors.VP1.groups[0].layers = [{ id: 'layer-vp', src: 'preview-layer' }]
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'saveMap', map: previewDoc, preview: true })
+    await left.until('preview', () => left.since('preview').some((msg) => msg.type === 'preview' && (msg.mapSlice.layers[0] as { src?: string }).src === 'preview-layer'))
+    await right.until('preview right', () => right.since('preview').length === 1)
+    assert.equal(left.since('fire').length, 0)
+    assert.equal(ctl.latestState()?.live.standbyCueId, standby)
+    assert.equal(JSON.stringify(ctl.latestState()?.live.looks), looks)
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'saveMap', map: previewDoc, preview: false })
+    await left.until('audition off', () => left.since('sync').some((msg) => msg.type === 'sync' && (msg.mapSlice?.layers[0] as { src?: string } | undefined)?.src === 'preview-layer'))
+    assert.equal(ctl.latestState()?.live.standbyCueId, standby)
+    assert.equal(JSON.stringify(ctl.latestState()?.live.looks), looks)
+    const late = new Peer(server.port)
+    peers.push(late)
+    await late.open()
+    late.send({ type: 'hello', role: 'output', outputId: leftOut.id, projectId })
+    await late.until('resync', () => late.messages.some((msg) => msg.type === 'sync' && msg.look?.map?.sceneId === 'scene-vp' && (msg.mapSlice?.layers[0] as { src?: string } | undefined)?.src === 'preview-layer'))
+
+    ctl.send({ type: 'setStandby', cueId: mapCue.id })
+    ctl.send({ type: 'updateAction', cueId: mapCue.id, actionId: mapAction.id, patch: { surfaceId: 'p1', sceneId: 'scene-a' } })
+    await ctl.until('physical action', () => ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.actions[0]?.surfaceId === 'p1')
+    left.mark()
+    right.mark()
+    ctl.send({ type: 'go', cueId: mapCue.id })
+    await left.until('physical fire', () => left.since('fire').length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(right.since('fire').length, 0)
+    const physical = left.since('fire')[0]
+    assert.equal(physical.type === 'fire' && physical.mapSlice?.projectorId, 'p1')
+    assert.equal(physical.type === 'fire' && physical.mapSlice?.cropOffset, undefined)
+    assert.equal(physical.type === 'fire' && (physical.mapSlice?.layers[0] as { src?: string } | undefined)?.src, 'grid')
+
+    ctl.send({
+      type: 'updateAction',
+      cueId: mapCue.id,
+      actionId: mapAction.id,
+      patch: { surfaceId: 'p1', sceneId: null, src: '/media/dot.png', fileName: 'dot.png' },
+    })
+    await ctl.until(
+      'map library media',
+      () => {
+        const action = ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.actions[0]
+        return !!action?.src?.endsWith('/dot.png') && !action.sceneId
+      },
+    )
+    const mediaSrc = ctl.latestState()?.show.cues.find((cue) => cue.id === mapCue.id)?.actions[0]?.src
+    assert.ok(mediaSrc)
+    left.mark()
+    ctl.send({ type: 'setStandby', cueId: mapCue.id })
+    ctl.send({ type: 'go', cueId: mapCue.id })
+    await left.until('media fire', () => left.since('fire').length === 1)
+    const mediaFire = left.since('fire')[0]
+    assert.equal(mediaFire.type === 'fire' && (mediaFire.mapSlice?.layers[0] as { src?: string } | undefined)?.src, mediaSrc)
+    assert.equal(mediaFire.type === 'fire' && mediaFire.mapSlice?.sceneId, '')
+    assert.equal(ctl.latestState()?.live.looks[leftOut.id]?.map?.src, mediaSrc)
+    assert.equal(ctl.latestState()?.live.looks[leftOut.id]?.map?.sceneId, undefined)
+
+    ctl.send({ type: 'setLocked', locked: true })
+    await ctl.until('locked', () => ctl.latestState()?.show.locked === true)
+    const beforeLock = await readFile(mapPath, 'utf8')
+    ctl.mark()
+    ctl.send({
+      type: 'saveMap',
+      map: { assets: [], projectors: { p9: { name: 'Nope', resolution: { w: 10, h: 10 }, groups: [] } }, virtualProjectors: {} },
+      preview: false,
+    })
+    await ctl.until('rejected', () => ctl.since('rejected').some((msg) => msg.type === 'rejected'))
+    assert.equal(await readFile(mapPath, 'utf8'), beforeLock)
+    assert.equal(ctl.latestState()?.show.outputs.some((output) => output.name === 'Nope'), false)
+    assert.equal(ctl.latestState()?.live.looks[leftOut.id]?.map?.surfaceId, 'p1')
+    left.mark()
+    ctl.send({ type: 'panic' })
+    await ctl.until('panic look', () => ctl.latestState()?.live.looks[leftOut.id] == null)
+    await left.until('panic message', () => left.since('panic').length === 1)
+    ctl.send({ type: 'setStandby', cueId: screenCue.id })
+    await ctl.until('house standby', () => ctl.latestState()?.live.standbyCueId === screenCue.id)
+    screen.mark()
+    ctl.send({ type: 'go', cueId: screenCue.id })
+    await screen.until('screen fire', () => screen.since('fire').some((msg) => msg.type === 'fire' && msg.actions.some((action) => action.kind === 'blackout' && action.outputId === 'stage-left')))
+    console.log('map fan-out, preview, lock, and panic ok')
+  } finally {
+    for (const peer of peers) peer.close()
+    if (server) await server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function main(): Promise<void> {
   checkLookFolding()
   checkPackets()
   checkCueList()
   await checkArchive()
   await checkProjects()
+  await checkMap()
   const dir = await mkdtemp(path.join(tmpdir(), 'synclab-'))
   let server: RunningServer | null = null
   const peers: Peer[] = []
@@ -595,7 +854,7 @@ async function main(): Promise<void> {
       headers: { 'x-synclab-client': 'ada-client' },
       body: form,
     })
-    const payload = (await uploaded.json()) as { url: string; fileName: string }
+    const payload = (await uploaded.json()) as { url: string; fileName: string; id?: string }
     assert.equal(uploaded.status, 200)
     assert.equal(payload.fileName, 'dot.png')
     const file = await fetch(`http://127.0.0.1:${server.port}${payload.url}`)
@@ -614,13 +873,30 @@ async function main(): Promise<void> {
     await ctl.until('rejected script url', () => ctl.messages.some((msg) => msg.type === 'rejected'))
     ctl.send({ type: 'updateAction', cueId: 'cue-next', actionId, patch: { src: payload.url, fileName: payload.fileName } })
     await left.until('upload armed', () => left.messages.some((msg) => msg.type === 'arm' && msg.actions.some((action) => action.src?.endsWith(`/${payload.url.split('/').pop()}`))))
+    await ctl.until('library has upload', () => (ctl.latestState()?.show.library.length ?? 0) > 0)
+    const libraryId = payload.id ?? ctl.latestState()?.show.library.find((item) => item.fileName === 'dot.png')?.id
+    assert.ok(libraryId)
+    const renamed = await fetch(`http://127.0.0.1:${server.port}/api/media/${encodeURIComponent(libraryId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-synclab-client': 'ada-client' },
+      body: JSON.stringify({ fileName: 'Spot.png' }),
+    })
+    const renameBody = (await renamed.json()) as { fileName?: string; url?: string; error?: string }
+    assert.equal(renamed.status, 200, renameBody.error ?? '')
+    assert.equal(renameBody.fileName, 'Spot.png')
+    await ctl.until('library renamed', () => {
+      const state = ctl.latestState()
+      const asset = state?.show.library.find((item) => item.id === libraryId)
+      const action = state?.show.cues.find((cue) => cue.id === 'cue-next')?.actions.find((item) => item.id === actionId)
+      return asset?.fileName === 'Spot.png' && !!asset.src && action?.fileName === 'Spot.png' && action.src === asset.src
+    })
     for (const peer of [left, right]) peer.mark()
     ctl.send({ type: 'go', cueId: 'cue-next' })
     await ctl.until('advanced past next', () => ctl.latestState()?.live.standbyCueId === null)
     await new Promise((resolve) => setTimeout(resolve, 100))
     assert.equal(left.since('fire').length, 1)
     assert.equal(right.since('fire').length, 0)
-    console.log('upload, arm, and single-output GO ok')
+    console.log('upload, rename, arm, and single-output GO ok')
 
     ctl.send({ type: 'addCue' })
     await ctl.until('cue added', () => (ctl.latestState()?.show.cues.length ?? 0) === 4)
@@ -1519,7 +1795,7 @@ async function main(): Promise<void> {
 
     const activeId = ctl.latestState()?.live.activeProjectId
     assert.ok(activeId)
-    assert.ok(ctl.latestState()?.show.library.some((item) => item.fileName === 'dot.png'))
+    assert.ok(ctl.latestState()?.show.library.some((item) => item.fileName === 'Spot.png'))
     const exported = await fetch(`http://127.0.0.1:${server.port}/api/projects/${activeId}/export`)
     assert.equal(exported.status, 200)
     assert.match(exported.headers.get('content-disposition') ?? '', /synclab\.zip/)
@@ -1535,7 +1811,7 @@ async function main(): Promise<void> {
     assert.equal(imported.status, 200, importedBody)
     await ctl.until('imported project', () => ctl.latestState()?.live.activeProjectId !== activeId && ctl.latestState()?.show.name === 'Evening')
     const importedId = ctl.latestState()?.live.activeProjectId
-    const importedMedia = ctl.latestState()?.show.library.find((item) => item.fileName === 'dot.png')
+    const importedMedia = ctl.latestState()?.show.library.find((item) => item.fileName === 'Spot.png')
     assert.ok(importedId && importedMedia)
     const mediaRes = await fetch(`http://127.0.0.1:${server.port}${importedMedia.src}`)
     assert.equal(mediaRes.status, 200)

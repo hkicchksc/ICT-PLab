@@ -1,6 +1,6 @@
 # PLab
 
-A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, or web page together, scheduled against one server clock (about 100 ms on a local network).
+A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, web page, or Screen Mapping scene together, scheduled against one server clock (about 100 ms on a local network).
 
 One show server owns the cue list, the standby cue, and the clock. Controllers and outputs are browsers that talk only to that server, so two operators cannot double-fire the same cue.
 
@@ -8,13 +8,14 @@ One show server owns the cue list, the standby cue, and the clock. Controllers a
 
 - **Show server.** One Node process. Stores the show, serves uploaded media, and is the only writer of live state.
 - **Controller.** Any number of browsers on `/`. Shared cue list, cue editor, GO, and panic. Each operator sets a display name so the others can see who is connected.
-- **Output.** Any number of browsers on `/out/<output-id>`, usually fullscreen on the show machines. Every machine opened on the same URL plays the same thing, so a spare laptop can mirror a screen.
+- **Output.** Any number of browsers on `/out/<output-id>`, usually fullscreen on the show machines. Every machine opened on the same URL plays the same thing, so a spare laptop can mirror a screen. A Screen Mapping output is one projector: open its address the same way as a screen.
+- **Screen Mapping editor.** A browser on `/map` (PLab favicon). It edits the projector layout for the open project and uses the same Library as the controller. Soft-edge blend gamma, greyscale stage masks, and **Audition** (preview on the projectors without GO or moving standby) live there. The show server keeps that layout in `map.json`, next to the cue list, and keeps the cue list, the clock, and the other outputs.
 
 ## What a cue does
 
 A show is an ordered list. One cue is **standby**: the cue GO will fire. After it fires, the next cue becomes standby. Double-click a cue, or use **Standby** in the inspector, to move the pointer.
 
-Each cue has a name and one or more actions. An action targets one output and is one of:
+Each cue has a name and one or more actions. An action targets one output, or for Screen Mapping it names a surface and a scene, and is one of:
 
 - image
 - video (loop, volume)
@@ -22,6 +23,7 @@ Each cue has a name and one or more actions. An action targets one output and is
 - web page URL
 - blackout (clear that output)
 - DMX levels on an E1.31 or Art-Net universe
+- Screen Mapping (a surface plus a scene, or Library media on that surface; no single output). A surface is one projector or one virtual projector. GO sends that scene or media to the projector, or, for a virtual projector, one cropped slice to each member. House warp, soft-edge blend (including blend gamma), and optional greyscale stage masks stay on the surface.
 
 A cue can also play or stop another cue. Play starts that cue at the same moment. Stop cuts it before this cue's own actions. Standby stays put, and the other cue's After this cue does not run.
 
@@ -43,6 +45,8 @@ There are no accounts. The app is meant for a trusted LAN.
 - Machines on the same network as the show server
 
 ## Run in development
+
+From the repository root on macOS or Linux: `chmod +x start.sh` once, then `./start.sh dev`. Or by hand:
 
 ```bash
 cd web-app
@@ -78,6 +82,8 @@ Open [http://localhost:8788](http://localhost:8788). The show file and uploads a
 
 ## Run a production build without Docker
 
+From the repository root on macOS or Linux: `./start.sh` (or `./start.sh prod`). Or by hand:
+
 ```bash
 cd web-app
 npm install
@@ -97,7 +103,7 @@ The controller and the output pages are then both served on port **8788**.
 ## Using a show
 
 1. Open the controller and set your name in the top bar.
-2. Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen.
+2. Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen. **Screen Mapping editor** opens `/map`. Saving there creates a Screen Mapping output for each projector and shows its address like a screen. A Screen Mapping action then picks the surface and a scene, or Library media on that surface without a scene. **Audition** in the editor paints the projectors without GO or moving standby; turning it off restores the house look.
 3. Add cues. In the inspector, add an action, pick the output and the kind, then upload a file or paste a web URL. Image, video, and audio uploads are limited to 1 GB. Accepted extensions: png, jpg, jpeg, gif, webp, svg, bmp, mp4, webm, mov, m4v, mp3, wav, ogg, m4a, aac, flac.
 4. Select the standby cue. **GO** or **Space** fires it. Arrow keys move the selection, **S** sets standby, **P** plays the selected cue without advancing standby. Open **Settings** to change those shortcuts or to show and hide panels. The first of two simultaneous GO presses wins; the other is ignored. **Undo** and **Redo** (Ctrl+Z and Ctrl+Y) step through cue, output, and library edits. GO, standby, panic, and the lock are left as they are. A file removed from the library can come back until a later edit drops that step.
 5. **Panic** blacks out every output and stops audio without moving standby. In **Outputs**, under **OSC Panic & Hard stop**, you can list address patterns that Panic and Hard stop (Esc cut / fade done) send to every OSC output. Leave a list empty to skip OSC for that action. Open **/logs** (or **Logs** in the top bar) for a live view of show-server activity.
@@ -110,11 +116,11 @@ Drag the handles between the cue list, cue settings, and outputs columns to resi
 
 **Projects** in the top bar lists every show on this server. Use a separate project for each client or venue. **New project** starts another cue list. Opening one stops the outputs, then they catch up to that project's saved look. The show name is the project name.
 
-**Export** downloads a `.synclab.zip` of the open project: the cue list plus every file in its library. **Import** adds that zip (or a `show.json` on its own) as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.
+**Export** downloads a `.synclab.zip` of the open project: the cue list, `map.json` when the project has one, and every file in its library. **Import** adds that zip (or a `show.json` on its own) as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.
 
-Each project has a **Library** under the outputs. Add a file there, or upload it from a cue. An image, video, or audio action can then pick that file again, so two cues share one copy. A file that is still on a cue, or still on stage, stays until you take it off.
+Each project has a **Library** under the outputs. Add a file there, or upload it from a cue or the Screen Mapping editor sidebar — both UIs share the same list. Click a Library name to rename it; the file id and on-disk path stay put, so cues and map layers keep working. An image, video, or audio action — and a Screen Mapping action’s optional media — can pick that file again, so two cues share one copy. A file that is still on a cue, or still on stage, stays until you take it off.
 
-Uploads for the open project are stored in `web-app/data/projects/<id>/media/` and the cue list in `show.json` beside it. `web-app/data/projects.json` remembers which project is open. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
+Uploads for the open project are stored in `web-app/data/projects/<id>/media/`, the cue list in `show.json`, and the projector layout in `map.json` beside it. A project with no `map.json` has an empty map. `web-app/data/projects.json` remembers which project is open. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
 
 The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
 
@@ -131,7 +137,8 @@ web-app/
   server/     HTTP, WebSocket, show store, media upload, log ring
   shared/     Message and cue types used by the server and both UIs
   web/        Vite + React controller (/), logs (/logs), and output (/out/:id)
-  data/       projects.json, and one folder per project with show.json and media
+  public/map/ Screen Mapping editor (/map)
+  data/       projects.json, and one folder per project with show.json, map.json, and media
 docker-compose.yml
 ```
 

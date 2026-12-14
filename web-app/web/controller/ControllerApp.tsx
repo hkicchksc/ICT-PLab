@@ -23,6 +23,7 @@ import {
   type LiveSnapshot,
   type MediaAsset,
   type DmxProtocol,
+  type MapSurface,
   type MediaKind,
   type MidiMessageKind,
   type OscArg,
@@ -95,6 +96,7 @@ function localSummary(action: CueAction): string {
   }
   if (action.kind === 'playCue') return t('Play cue')
   if (action.kind === 'stopCue') return t('Stop cue')
+  if (action.kind === 'map') return t('Screen Mapping')
   if (action.kind === 'title') return action.titleText?.trim() || t('Title')
   if (action.kind === 'blackout') return t('Blackout')
   if (action.kind === 'webpage') return action.src || t('Web page')
@@ -119,16 +121,44 @@ const KIND_LABEL: Record<MediaKind, string> = {
   title: 'Title',
   playCue: 'Play cue',
   stopCue: 'Stop cue',
+  map: 'Screen Mapping',
 }
 
 const CUE_TARGET = '__cue__'
+const MAP_TARGET = '__map__'
 const CUE_CONTROL_KINDS: readonly MediaKind[] = ['playCue', 'stopCue']
 
 function outputKindTag(kind: OutputKind): string {
   if (kind === 'osc') return 'OSC'
   if (kind === 'midi') return 'MIDI'
   if (kind === 'dmx') return 'DMX'
+  if (kind === 'map') return 'Screen Mapping'
   return ''
+}
+
+function mapActionLabel(action: CueAction, surfaces: MapSurface[]): string {
+  const surface = surfaces.find((item) => item.id === action.surfaceId)
+  const scene = surface?.scenes.find((item) => item.id === action.sceneId)
+  if (surface && scene) return `${surface.name} · ${scene.name}`
+  if (surface && action.src) return `${surface.name} · ${action.fileName || action.src}`
+  if (surface) return surface.name
+  return t('Screen Mapping')
+}
+
+function mapLookText(look: OutputLook | null, surfaces: MapSurface[]): string {
+  if (!look?.map) return t('Black')
+  return mapActionLabel(
+    {
+      id: '',
+      outputId: '',
+      kind: 'map',
+      surfaceId: look.map.surfaceId,
+      sceneId: look.map.sceneId ?? undefined,
+      src: look.map.src ?? undefined,
+      fileName: look.map.fileName ?? undefined,
+    },
+    surfaces,
+  )
 }
 
 function devicePill(kind: OutputKind, presence: OutputPresence | undefined): { text: string; tone: string } {
@@ -945,6 +975,15 @@ export function ControllerApp() {
     if (!response.ok) setError(await errorText(response, 'Could not remove that file'))
   }
 
+  async function renameAsset(id: string, fileName: string) {
+    const response = await apiFetch(`/api/media/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName }),
+    })
+    if (!response.ok) setError(await errorText(response, 'Could not rename that file'))
+  }
+
   const picked = new Set(chosenIds())
   const numbers = cueNumbers(show?.cues ?? [])
   const visibleCues = (show?.cues ?? []).filter((cue) => {
@@ -1341,7 +1380,11 @@ export function ControllerApp() {
                     <ul className="cue-action-list">
                       {cue.actions.map((action) => (
                         <li key={action.id}>
-                          {isCueControl(action.kind) ? controlLabel(action, show?.cues ?? []) : `${nameOf(action.outputId)} · ${localSummary(action)}`}
+                          {action.kind === 'map'
+                            ? mapActionLabel(action, live?.surfaces ?? [])
+                            : isCueControl(action.kind)
+                              ? controlLabel(action, show?.cues ?? [])
+                              : `${nameOf(action.outputId)} · ${localSummary(action)}`}
                         </li>
                       ))}
                     </ul>
@@ -1371,6 +1414,7 @@ export function ControllerApp() {
               isStandby={selected.id === live?.standbyCueId}
               locked={!!show.locked}
               warnings={warningsFor(selected, show.cues, show.outputs, live?.midiPorts ?? [])}
+              surfaces={live?.surfaces ?? []}
               library={show.library ?? []}
               uploadingId={uploadingId}
               selectedCount={picked.has(selected.id) ? picked.size : 1}
@@ -1389,8 +1433,14 @@ export function ControllerApp() {
               onRemove={(actionId) => {
                 const action = selected.actions.find((item) => item.id === actionId)
                 const outputName = show.outputs.find((output) => output.id === action?.outputId)?.name
-                const label = !action ? t('this action') : isCueControl(action.kind) ? controlLabel(action, show.cues) : localSummary(action)
-                const where = action && !isCueControl(action.kind) && outputName ? t(' on {output}', { output: outputName }) : ''
+                const label = !action
+                  ? t('this action')
+                  : action.kind === 'map'
+                    ? mapActionLabel(action, live?.surfaces ?? [])
+                    : isCueControl(action.kind)
+                      ? controlLabel(action, show.cues)
+                      : localSummary(action)
+                const where = action && !isCueControl(action.kind) && action.kind !== 'map' && outputName ? t(' on {output}', { output: outputName }) : ''
                 if (!window.confirm(t('Remove {label}{where} from "{name}"?', { label, where, name: selected.name }))) return
                 send({ type: 'removeAction', cueId: selected.id, actionId })
               }}
@@ -1428,9 +1478,19 @@ export function ControllerApp() {
         <aside className="outputs">
           <div className="panel-head">
             <h2>{t('Outputs')}</h2>
-            <button type="button" className="text-btn" title={t('Hide outputs')} onClick={() => patchLayout({ outputsVisible: false })}>
-              {t('Hide')}
-            </button>
+            <div className="head-actions">
+              <a
+                className="text-btn"
+                href={live?.activeProjectId ? `/map/index.html?project=${encodeURIComponent(live.activeProjectId)}` : '/map/index.html'}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t('Screen Mapping editor')}
+              </a>
+              <button type="button" className="text-btn" title={t('Hide outputs')} onClick={() => patchLayout({ outputsVisible: false })}>
+                {t('Hide')}
+              </button>
+            </div>
           </div>
           <div className="output-scroll">
             {show && (
@@ -1445,7 +1505,7 @@ export function ControllerApp() {
             {show?.outputs.map((output) => {
               const kind = outputKindOf(output)
               const presence = live?.outputs.find((item) => item.outputId === output.id)
-              const pill = kind === 'screen' ? (presence ? presenceLabel(presence) : { text: t('Offline'), tone: 'offline' }) : devicePill(kind, presence)
+              const pill = kind === 'screen' || kind === 'map' ? (presence ? presenceLabel(presence) : { text: t('Offline'), tone: 'offline' }) : devicePill(kind, presence)
               const projectQuery = live && live.houseProjectId && live.activeProjectId !== live.houseProjectId
                 ? `?project=${encodeURIComponent(live.activeProjectId)}`
                 : ''
@@ -1454,7 +1514,11 @@ export function ControllerApp() {
               const shareUrl = shareHost
                 ? `${location.protocol}//${shareHost}${location.port ? `:${location.port}` : ''}/out/${encodeURIComponent(output.id)}${projectQuery}`
                 : ''
-              const now = kind === 'screen' ? lookLabel(live?.looks[output.id] ?? null) : live?.sent?.[output.id] || t('Idle')
+              const now = kind === 'map'
+                ? mapLookText(live?.looks[output.id] ?? null, live?.surfaces ?? [])
+                : kind === 'screen'
+                  ? lookLabel(live?.looks[output.id] ?? null)
+                  : live?.sent?.[output.id] || t('Idle')
               const cueUses = outputCueUses(show.cues, output.id)
               return (
                 <article key={output.id} className="output-card">
@@ -1468,7 +1532,7 @@ export function ControllerApp() {
                     />
                     <span className={`pill ${pill.tone}`}>{pill.text}</span>
                   </div>
-                  {kind !== 'screen' && <p className="kind-tag">{outputKindTag(kind)}</p>}
+                  {kind !== 'screen' && <p className="kind-tag">{t(outputKindTag(kind))}</p>}
                   <p className="now">{t('Now: {text}', { text: now })}</p>
                   {kind === 'osc' && (
                     <>
@@ -1524,7 +1588,7 @@ export function ControllerApp() {
                       onChange={(patch) => send({ type: 'updateOutput', outputId: output.id, ...patch })}
                     />
                   )}
-                  {kind === 'screen' && (
+                  {(kind === 'screen' || kind === 'map') && (
                     <>
                       <div className="out-links">
                         <a href={localUrl} target="_blank" rel="noreferrer">
@@ -1543,7 +1607,7 @@ export function ControllerApp() {
                       <input className="lan-url" readOnly value={shareUrl && shareUrl !== localUrl ? shareUrl : localUrl} onFocus={(event) => event.target.select()} aria-label={t('{name} address', { name: output.name })} />
                     </>
                   )}
-                  {kind !== 'screen' && (
+                  {kind !== 'screen' && kind !== 'map' && (
                     <div className="out-links">
                       <button
                         type="button"
@@ -1578,6 +1642,7 @@ export function ControllerApp() {
               />
               <select aria-label={t('New output kind')} value={outputKind} disabled={!!show?.locked} onChange={(event) => setOutputKind(event.target.value as OutputKind)}>
                 <option value="screen">{t('Screen')}</option>
+                <option value="map">{t('Screen Mapping')}</option>
                 <option value="osc">OSC</option>
                 <option value="midi">MIDI</option>
                 <option value="dmx">DMX</option>
@@ -1622,7 +1687,13 @@ export function ControllerApp() {
                           <span className="library-thumb library-kind-mark">{asset.kind === 'video' ? t('Vid') : t('Aud')}</span>
                         )}
                         <span className="library-meta">
-                          <span className="library-name" title={asset.fileName}>{asset.fileName}</span>
+                          <TextCommit
+                            className="library-name"
+                            value={asset.fileName}
+                            ariaLabel={t('Library file name')}
+                            disabled={!!show?.locked}
+                            onCommit={(fileName) => void renameAsset(asset.id, fileName)}
+                          />
                           <span className="library-kind">
                             {t(KIND_LABEL[asset.kind] ?? asset.kind)} · {formatBytes(asset.bytes)}
                             {used > 0 ? ` · ${t('{count} in use', { count: used })}` : ''}
@@ -1938,6 +2009,7 @@ function CueInspector({
   isStandby,
   locked,
   warnings,
+  surfaces,
   library,
   uploadingId,
   selectedCount,
@@ -1960,6 +2032,7 @@ function CueInspector({
   isStandby: boolean
   locked: boolean
   warnings: string[]
+  surfaces: MapSurface[]
   library: MediaAsset[]
   uploadingId: string | null
   selectedCount: number
@@ -1993,12 +2066,17 @@ function CueInspector({
   const kids = childCues(cues, cue)
   const numbers = cueNumbers(cues)
   const cueControlDraft = draftOutput === CUE_TARGET
+  const mapDraft = draftOutput === MAP_TARGET
   const draftOutputDef = outputs.find((output) => output.id === draftOutput)
-  const kindChoices = cueControlDraft ? CUE_CONTROL_KINDS : mediaKindsFor(outputKindOf(draftOutputDef ?? { kind: 'screen' }))
+  const kindChoices: readonly MediaKind[] = cueControlDraft
+    ? CUE_CONTROL_KINDS
+    : mapDraft
+      ? ['map']
+      : mediaKindsFor(outputKindOf(draftOutputDef ?? { kind: 'screen' }))
   const activeKind = kindChoices.includes(draftKind) ? draftKind : kindChoices[0]
 
   useEffect(() => {
-    if (draftOutput === CUE_TARGET) return
+    if (draftOutput === CUE_TARGET || draftOutput === MAP_TARGET) return
     if (!outputs.some((output) => output.id === draftOutput)) setDraftOutput(outputs[0]?.id ?? CUE_TARGET)
   }, [outputs, draftOutput])
 
@@ -2211,7 +2289,7 @@ function CueInspector({
                   {closed ? '▸' : '▾'}
                 </button>
                 <span className="action-summary">
-                  {control ? controlLabel(action, cues) : `${outputName} · ${localSummary(action)}`}
+                  {control ? controlLabel(action, cues) : action.kind === 'map' ? mapActionLabel(action, surfaces) : `${outputName} · ${localSummary(action)}`}
                 </span>
                 <button type="button" className="text-btn danger" onClick={() => onRemove(action.id)}>
                   {t('Remove')}
@@ -2261,6 +2339,75 @@ function CueInspector({
                     </select>
                   </label>
                 </>
+              ) : action.kind === 'map' ? (
+              <>
+              <label className="field">
+                <FieldLabel tip={t('One projector, or one virtual projector, from the Screen Mapping editor. GO sends this scene or media to those projectors.')}>{t('Surface')}</FieldLabel>
+                <select
+                  aria-label={t('Surface')}
+                  value={surfaces.some((item) => item.id === action.surfaceId) ? action.surfaceId : ''}
+                  onChange={(event) => {
+                    const surface = surfaces.find((item) => item.id === event.target.value)
+                    const keepMedia = !!action.src
+                    const sceneId = keepMedia
+                      ? null
+                      : surface?.scenes.some((scene) => scene.id === action.sceneId)
+                        ? action.sceneId
+                        : surface?.scenes[0]?.id
+                    onPatch(action.id, { surfaceId: surface?.id ?? null, sceneId: sceneId ?? null })
+                  }}
+                >
+                  <option value="">{t('Choose a surface')}</option>
+                  {surfaces.map((surface) => (
+                    <option key={surface.id} value={surface.id}>
+                      {surface.kind === 'vp' ? `${surface.name} · ${t('Virtual')}` : surface.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <FieldLabel tip={t('A scene from the Screen Mapping editor, or leave empty and pick Library media below. House warp on the surface still applies.')}>{t('Scene')}</FieldLabel>
+                <select
+                  aria-label={t('Scene')}
+                  value={surfaces.find((item) => item.id === action.surfaceId)?.scenes.some((scene) => scene.id === action.sceneId) ? action.sceneId : ''}
+                  onChange={(event) => {
+                    const sceneId = event.target.value || null
+                    onPatch(action.id, sceneId ? { sceneId, src: null, fileName: null } : { sceneId: null })
+                  }}
+                >
+                  <option value="">{action.src ? t('Library media (no scene)') : t('Choose a scene')}</option>
+                  {(surfaces.find((item) => item.id === action.surfaceId)?.scenes ?? []).map((scene) => (
+                    <option key={scene.id} value={scene.id}>
+                      {scene.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <FieldLabel tip={t('Optional. Play this Library file on the surface without building a full scene. Clears the scene when set.')}>{t('Library media')}</FieldLabel>
+                <select
+                  aria-label={t('Library media')}
+                  value={library.find((asset) => asset.src === action.src)?.id ?? ''}
+                  onChange={(event) => {
+                    const asset = library.find((item) => item.id === event.target.value)
+                    if (!asset) {
+                      onPatch(action.id, { src: null, fileName: null })
+                      return
+                    }
+                    onPatch(action.id, { src: asset.src, fileName: asset.fileName, sceneId: null })
+                  }}
+                >
+                  <option value="">{action.fileName || action.src ? t('From library') : t('None — use a scene')}</option>
+                  {library
+                    .filter((asset) => asset.kind === 'image' || asset.kind === 'video')
+                    .map((asset) => (
+                      <option key={asset.id} value={asset.id}>
+                        {asset.fileName}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              </>
               ) : (
               <>
               <label className="field">
@@ -2270,7 +2417,7 @@ function CueInspector({
                     const tag = outputKindTag(outputKindOf(output))
                     return (
                       <option key={output.id} value={output.id}>
-                        {tag ? `${output.name} · ${tag}` : output.name}
+                        {tag ? `${output.name} · ${t(tag)}` : output.name}
                       </option>
                     )
                   })}
@@ -2414,7 +2561,7 @@ function CueInspector({
           className="add-action"
           onSubmit={(event) => {
             event.preventDefault()
-            if (draftOutput === CUE_TARGET) {
+            if (draftOutput === CUE_TARGET || draftOutput === MAP_TARGET || activeKind === 'map') {
               onAdd('', activeKind)
               return
             }
@@ -2424,11 +2571,12 @@ function CueInspector({
         >
           <select value={draftOutput} onChange={(event) => setDraftOutput(event.target.value)} aria-label={t('Output for the new action')}>
             <option value={CUE_TARGET}>{t('Another cue')}</option>
+            <option value={MAP_TARGET}>{t('Screen Mapping')}</option>
             {outputs.map((output) => {
               const tag = outputKindTag(outputKindOf(output))
               return (
                 <option key={output.id} value={output.id}>
-                  {tag ? `${output.name} · ${tag}` : output.name}
+                  {tag ? `${output.name} · ${t(tag)}` : output.name}
                 </option>
               )
             })}
@@ -2440,12 +2588,15 @@ function CueInspector({
               </option>
             ))}
           </select>
-          <button type="submit" disabled={draftOutput !== CUE_TARGET && !draftOutput}>
+          <button type="submit" disabled={draftOutput !== CUE_TARGET && draftOutput !== MAP_TARGET && !draftOutput}>
             {t('Add action')}
           </button>
         </form>}
         {!isGroupCue && cueControlDraft && (
           <p className="hint">{t('Play starts that cue at the same time. Stop cuts it first. Standby stays here.')}</p>
+        )}
+        {!isGroupCue && mapDraft && (
+          <p className="hint">{t('A Screen Mapping action names a surface, then a scene or Library media. GO sends that to the projectors.')}</p>
         )}
       </fieldset>
     </div>

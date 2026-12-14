@@ -4,8 +4,8 @@ export const DEFAULT_AUTO_AFTER_MS = 5000
 export const MAX_FADE_MS = 60_000
 export const DEFAULT_FADE_MS = 1000
 
-export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout' | 'osc' | 'midi' | 'dmx' | 'fade' | 'title' | 'playCue' | 'stopCue'
-export type OutputKind = 'screen' | 'osc' | 'midi' | 'dmx'
+export type MediaKind = 'image' | 'video' | 'audio' | 'webpage' | 'blackout' | 'osc' | 'midi' | 'dmx' | 'fade' | 'title' | 'playCue' | 'stopCue' | 'map'
+export type OutputKind = 'screen' | 'osc' | 'midi' | 'dmx' | 'map'
 export type DmxProtocol = 'e131' | 'artnet'
 export type CueContinue = 'manual' | 'auto' | 'follow'
 export type OscArgType = 'i' | 'f' | 's' | 'T' | 'F'
@@ -115,6 +115,13 @@ export interface CueAction {
   titleText?: string
   /** Play and stop actions: the cue to start or cut. */
   targetCueId?: string
+  /** Map action: one projector id, or one virtual projector id, in map.json. */
+  surfaceId?: string
+  /**
+   * Map action: a scene on that surface. Optional when `src` is set — Library
+   * media can fill the surface without a pre-built scene.
+   */
+  sceneId?: string
 }
 
 export interface Cue {
@@ -189,6 +196,47 @@ export interface OutputLook {
   /** Absolute level after a fade action. Omitted means the action's own volume. */
   audioLevel?: number
   visualLevel?: number
+  /**
+   * Map output: surface (+ optional scene) to resolve from map.json.
+   * When `src` is set and sceneId is empty, the look is Library media on that surface.
+   */
+  map?: { surfaceId: string; sceneId?: string | null; src?: string | null; fileName?: string | null } | null
+}
+
+/** One projector's share of a map scene, ready for the output renderer. */
+export interface MapSlice {
+  outputId: string
+  projectorId: string
+  surfaceId: string
+  sceneId: string
+  layers: unknown[]
+  cropOffset?: { left: number; right: number; top: number; bottom: number } | null
+  edgeBlend?: { left: number; right: number; top: number; bottom: number; gamma?: number } | null
+  correction?: unknown
+  overlapMap?: unknown
+  /** Soft greyscale vignette stage mask (QLab-style alignment aid). */
+  greyscaleMask?: boolean
+  /** Custom greyscale stage mask image (`/media/...`). Black hides, white shows. */
+  stageMaskSrc?: string | null
+  transition?: { type: string; duration: number }
+}
+
+/** Projector map stored beside show.json. The shape matches a map-editor project. */
+export interface MapFile {
+  /**
+   * Legacy PM King asset catalog. New saves keep this empty; layers point at
+   * project Library `/media/...` URLs (and optional libraryId / assetId).
+   */
+  assets: unknown[]
+  projectors: Record<string, unknown>
+  virtualProjectors: Record<string, unknown>
+}
+
+export interface MapSurface {
+  id: string
+  name: string
+  kind: 'projector' | 'vp'
+  scenes: { id: string; name: string }[]
 }
 
 export interface ControllerPresence {
@@ -246,6 +294,10 @@ export interface LiveSnapshot {
   houseProjectId: string
   canUndo: boolean
   canRedo: boolean
+  /** Bumps when map.json is saved. The full map document stays off this snapshot. */
+  mapRevision: number
+  /** Surfaces and scenes for the cue inspector. Not the warp document. */
+  surfaces: MapSurface[]
 }
 
 export interface ActionPatch {
@@ -268,11 +320,15 @@ export interface ActionPatch {
   durationMs?: number
   titleText?: string
   targetCueId?: string | null
+  surfaceId?: string | null
+  sceneId?: string | null
 }
 
 export type ClientMessage =
   | { type: 'hello'; role: 'controller'; name: string; clientId?: string; projectId?: string }
   | { type: 'hello'; role: 'output'; outputId: string; projectId?: string }
+  | { type: 'hello'; role: 'mapper'; projectId?: string; clientId?: string }
+  | { type: 'saveMap'; map: unknown; preview: boolean }
   | { type: 'rename'; name: string }
   | { type: 'renameShow'; name: string }
   | { type: 'go'; cueId: string }
@@ -331,14 +387,17 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'state'; show: ShowFile; live: LiveSnapshot; serverNow: number }
   | { type: 'clock'; seq: number; clientSent: number; serverRecv: number; serverSent: number }
-  | { type: 'arm'; cueId: string | null; actions: CueAction[] }
-  | { type: 'fire'; cueId: string; goAt: number; actions: CueAction[] }
-  | { type: 'sync'; look: OutputLook | null }
+  | { type: 'arm'; cueId: string | null; actions: CueAction[]; mapSlice?: MapSlice | null }
+  | { type: 'fire'; cueId: string; goAt: number; actions: CueAction[]; mapSlice?: MapSlice | null }
+  | { type: 'sync'; look: OutputLook | null; mapSlice?: MapSlice | null }
+  | { type: 'preview'; mapSlice: MapSlice }
+  | { type: 'map'; map: MapFile; revision: number; library?: MediaAsset[] }
+  | { type: 'mapUpdated'; revision: number; surfaces: MapSurface[] }
   | { type: 'panic' }
   | { type: 'fadeOut'; doneAt: number }
   | { type: 'rejected'; reason: string }
 
-const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'dmx', 'fade', 'title', 'playCue', 'stopCue']
+const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'dmx', 'fade', 'title', 'playCue', 'stopCue', 'map']
 const SCREEN_KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'fade', 'title']
 const MIDI_MESSAGES: readonly MidiMessageKind[] = ['noteOn', 'noteOff', 'cc', 'program']
 
@@ -361,7 +420,7 @@ export function isDirectKind(kind: MediaKind): boolean {
 }
 
 export function isOutputKind(value: unknown): value is OutputKind {
-  return value === 'screen' || value === 'osc' || value === 'midi' || value === 'dmx'
+  return value === 'screen' || value === 'osc' || value === 'midi' || value === 'dmx' || value === 'map'
 }
 
 export function isMidiMessage(value: unknown): value is MidiMessageKind {
@@ -369,7 +428,7 @@ export function isMidiMessage(value: unknown): value is MidiMessageKind {
 }
 
 export function outputKindOf(output: Pick<OutputDef, 'kind'>): OutputKind {
-  if (output.kind === 'osc' || output.kind === 'midi' || output.kind === 'dmx') return output.kind
+  if (output.kind === 'osc' || output.kind === 'midi' || output.kind === 'dmx' || output.kind === 'map') return output.kind
   return 'screen'
 }
 
@@ -377,6 +436,7 @@ export function mediaKindsFor(kind: OutputKind): readonly MediaKind[] {
   if (kind === 'osc') return ['osc']
   if (kind === 'midi') return ['midi']
   if (kind === 'dmx') return ['dmx']
+  if (kind === 'map') return ['map']
   return SCREEN_KINDS
 }
 
@@ -536,6 +596,7 @@ export function actionSummary(action: CueAction): string {
   }
   if (action.kind === 'playCue') return 'Play cue'
   if (action.kind === 'stopCue') return 'Stop cue'
+  if (action.kind === 'map') return 'Screen Mapping'
   if (action.kind === 'fade') return `Fade to ${Math.round((action.volume ?? 0) * 100)}%`
   if (action.kind === 'title') return action.titleText?.trim() || 'Title'
   if (action.kind === 'blackout') return 'Blackout'
@@ -556,6 +617,11 @@ export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[])
   for (const action of cue.actions) {
     if (isCueControl(action.kind)) {
       if (!action.targetCueId) warnings.push(action.kind === 'stopCue' ? 'Stop needs a cue' : 'Play needs a cue')
+      continue
+    }
+    if (action.kind === 'map') {
+      if (!action.surfaceId) warnings.push('Screen Mapping needs a surface')
+      else if (!action.sceneId && !action.src) warnings.push('Screen Mapping needs a scene or library media')
       continue
     }
     const output = outputs.find((item) => item.id === action.outputId)
@@ -593,7 +659,7 @@ export function cueWarnings(cue: Cue, outputs: OutputDef[], midiPorts: string[])
 export function layerIncoming(actions: CueAction[], slot: LayerSlot): CueAction | undefined {
   let found: CueAction | undefined
   for (const action of actions) {
-    if (isDirectKind(action.kind) || action.kind === 'fade' || isCueControl(action.kind)) continue
+    if (isDirectKind(action.kind) || action.kind === 'fade' || isCueControl(action.kind) || action.kind === 'map') continue
     if (action.kind === 'blackout') {
       found = action
       continue
@@ -734,6 +800,22 @@ function readPatch(value: unknown): ActionPatch | null {
       patch.targetCueId = targetCueId
     }
   }
+  if ('surfaceId' in value) {
+    if (value.surfaceId === null || value.surfaceId === '') patch.surfaceId = null
+    else {
+      const surfaceId = readId(value.surfaceId)
+      if (!surfaceId) return null
+      patch.surfaceId = surfaceId
+    }
+  }
+  if ('sceneId' in value) {
+    if (value.sceneId === null || value.sceneId === '') patch.sceneId = null
+    else {
+      const sceneId = readId(value.sceneId)
+      if (!sceneId) return null
+      patch.sceneId = sceneId
+    }
+  }
   return patch
 }
 
@@ -748,7 +830,13 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
       }
       const outputId = readId(value.outputId)
       if (value.role === 'output' && outputId) return { type: 'hello', role: 'output', outputId, projectId }
+      if (value.role === 'mapper') return { type: 'hello', role: 'mapper', projectId, clientId }
       return null
+    }
+    case 'saveMap': {
+      if (!isRecord(value.map)) return null
+      if ('preview' in value && typeof value.preview !== 'boolean') return null
+      return { type: 'saveMap', map: value.map, preview: value.preview === true }
     }
     case 'rename':
     case 'renameShow': {
@@ -970,7 +1058,7 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
     case 'addAction': {
       const cueId = readId(value.cueId)
       if (!cueId || !isMediaKind(value.kind)) return null
-      if (isCueControl(value.kind)) return { type: 'addAction', cueId, outputId: '', kind: value.kind }
+      if (isCueControl(value.kind) || value.kind === 'map') return { type: 'addAction', cueId, outputId: '', kind: value.kind }
       const outputId = readId(value.outputId)
       if (!outputId) return null
       return { type: 'addAction', cueId, outputId, kind: value.kind }
@@ -1009,16 +1097,58 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
         serverRecv: value.serverRecv,
         serverSent: value.serverSent,
       }
-    case 'arm':
+    case 'arm': {
       if (!Array.isArray(value.actions)) return null
       if (value.cueId !== null && typeof value.cueId !== 'string') return null
-      return { type: 'arm', cueId: (value.cueId as string | null) ?? null, actions: value.actions as CueAction[] }
-    case 'fire':
+      const mapSlice = readOptionalSlice(value)
+      if (mapSlice === false) return null
+      const arm: Extract<ServerMessage, { type: 'arm' }> = {
+        type: 'arm',
+        cueId: (value.cueId as string | null) ?? null,
+        actions: value.actions as CueAction[],
+      }
+      if (mapSlice !== undefined) arm.mapSlice = mapSlice
+      return arm
+    }
+    case 'fire': {
       if (typeof value.cueId !== 'string' || typeof value.goAt !== 'number' || !Array.isArray(value.actions)) return null
-      return { type: 'fire', cueId: value.cueId, goAt: value.goAt, actions: value.actions as CueAction[] }
-    case 'sync':
+      const mapSlice = readOptionalSlice(value)
+      if (mapSlice === false) return null
+      const fire: Extract<ServerMessage, { type: 'fire' }> = {
+        type: 'fire',
+        cueId: value.cueId,
+        goAt: value.goAt,
+        actions: value.actions as CueAction[],
+      }
+      if (mapSlice !== undefined) fire.mapSlice = mapSlice
+      return fire
+    }
+    case 'sync': {
       if (value.look !== null && !isRecord(value.look)) return null
-      return { type: 'sync', look: (value.look as OutputLook | null) ?? null }
+      const mapSlice = readOptionalSlice(value)
+      if (mapSlice === false) return null
+      const sync: Extract<ServerMessage, { type: 'sync' }> = { type: 'sync', look: (value.look as OutputLook | null) ?? null }
+      if (mapSlice !== undefined) sync.mapSlice = mapSlice
+      return sync
+    }
+    case 'preview': {
+      if (!isRecord(value.mapSlice)) return null
+      return { type: 'preview', mapSlice: value.mapSlice as unknown as MapSlice }
+    }
+    case 'map': {
+      if (!isRecord(value.map) || typeof value.revision !== 'number' || !Number.isFinite(value.revision)) return null
+      const mapMsg: Extract<ServerMessage, { type: 'map' }> = {
+        type: 'map',
+        map: value.map as unknown as MapFile,
+        revision: value.revision,
+      }
+      if (Array.isArray(value.library)) mapMsg.library = value.library as MediaAsset[]
+      return mapMsg
+    }
+    case 'mapUpdated': {
+      if (typeof value.revision !== 'number' || !Number.isFinite(value.revision) || !Array.isArray(value.surfaces)) return null
+      return { type: 'mapUpdated', revision: value.revision, surfaces: value.surfaces as MapSurface[] }
+    }
     case 'panic':
       return { type: 'panic' }
     case 'fadeOut':
@@ -1096,5 +1226,23 @@ export function sameMedia(a: CueAction | null, b: CueAction | null): boolean {
 export function sameLook(a: OutputLook | null, b: OutputLook | null): boolean {
   if (a === b) return true
   if (!a || !b) return !a && !b
-  return sameMedia(a.visual, b.visual) && sameMedia(a.audio, b.audio) && a.audioLevel === b.audioLevel && a.visualLevel === b.visualLevel
+  const mapA = a.map ?? null
+  const mapB = b.map ?? null
+  const sameMap =
+    !mapA && !mapB
+      ? true
+      : !!mapA &&
+        !!mapB &&
+        mapA.surfaceId === mapB.surfaceId &&
+        (mapA.sceneId ?? '') === (mapB.sceneId ?? '') &&
+        (mapA.src ?? '') === (mapB.src ?? '')
+  return sameMedia(a.visual, b.visual) && sameMedia(a.audio, b.audio) && a.audioLevel === b.audioLevel && a.visualLevel === b.visualLevel && sameMap
+}
+
+/** `undefined` when the field is absent, `false` when it is present but not a slice. */
+function readOptionalSlice(value: Record<string, unknown>): MapSlice | null | undefined | false {
+  if (!('mapSlice' in value)) return undefined
+  if (value.mapSlice === null) return null
+  if (!isRecord(value.mapSlice)) return false
+  return value.mapSlice as unknown as MapSlice
 }

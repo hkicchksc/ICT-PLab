@@ -99,7 +99,7 @@ function readOutput(value: unknown): OutputDef | null {
   const id = value.id.trim()
   const name = clipText(value.name, 80)
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || !name) return null
-  const kind = value.kind === 'osc' || value.kind === 'midi' || value.kind === 'dmx' ? value.kind : 'screen'
+  const kind = value.kind === 'osc' || value.kind === 'midi' || value.kind === 'dmx' || value.kind === 'map' ? value.kind : 'screen'
   if (kind === 'osc') {
     const host = typeof value.host === 'string' && isOscHost(value.host.trim()) ? value.host.trim() : '127.0.0.1'
     const port = typeof value.port === 'number' && isUdpPort(value.port) ? value.port : 8000
@@ -119,6 +119,7 @@ function readOutput(value: unknown): OutputDef | null {
     const midiPort = typeof value.midiPort === 'string' ? clipText(value.midiPort.replace(/[\r\n]/g, ''), 200) : ''
     return midiPort ? { id, name, kind, midiPort } : { id, name, kind }
   }
+  if (kind === 'map') return { id, name, kind }
   return { id, name, kind }
 }
 
@@ -130,6 +131,16 @@ function readAction(value: unknown, outputs: OutputDef[]): CueAction | null {
     const action: CueAction = { id, outputId: '', kind: value.kind }
     if (typeof value.targetCueId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.targetCueId.trim())) {
       action.targetCueId = value.targetCueId.trim()
+    }
+    return action
+  }
+  if (value.kind === 'map') {
+    const action: CueAction = { id, outputId: '', kind: 'map' }
+    if (typeof value.surfaceId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.surfaceId.trim())) {
+      action.surfaceId = value.surfaceId.trim()
+    }
+    if (typeof value.sceneId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value.sceneId.trim())) {
+      action.sceneId = value.sceneId.trim()
     }
     return action
   }
@@ -214,16 +225,26 @@ export function readCueList(value: unknown, outputs: OutputDef[]): Cue[] {
   return normalizeCueList(value.map((cue) => readCue(cue, outputs)).filter((cue): cue is Cue => !!cue))
 }
 
+function readMapRef(value: unknown): { surfaceId: string; sceneId: string } | null {
+  if (!isRecord(value) || typeof value.surfaceId !== 'string' || typeof value.sceneId !== 'string') return null
+  const surfaceId = value.surfaceId.trim()
+  const sceneId = value.sceneId.trim()
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(surfaceId) || !/^[A-Za-z0-9_-]{1,80}$/.test(sceneId)) return null
+  return { surfaceId, sceneId }
+}
+
 function readLook(value: unknown, outputs: OutputDef[]): OutputLook | null {
   if (!isRecord(value) || typeof value.cueId !== 'string' || typeof value.goAt !== 'number') return null
-  const visual = value.visual === null ? null : readAction(value.visual, outputs)
-  const audio = value.audio === null ? null : readAction(value.audio, outputs)
+  const visual = value.visual == null ? null : readAction(value.visual, outputs)
+  const audio = value.audio == null ? null : readAction(value.audio, outputs)
   if (value.visual && !visual) return null
   if (value.audio && !audio) return null
-  if (!visual && !audio) return null
+  const map = readMapRef(value.map)
+  if (!visual && !audio && !map) return null
   const look: OutputLook = { cueId: value.cueId, goAt: value.goAt, visual, audio }
   if (typeof value.audioLevel === 'number' && Number.isFinite(value.audioLevel)) look.audioLevel = Math.min(1, Math.max(0, value.audioLevel))
   if (typeof value.visualLevel === 'number' && Number.isFinite(value.visualLevel)) look.visualLevel = Math.min(1, Math.max(0, value.visualLevel))
+  if (map) look.map = map
   return look
 }
 

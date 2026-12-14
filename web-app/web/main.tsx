@@ -9,7 +9,8 @@ const root = document.getElementById('root')
 if (!root) throw new Error('Missing root')
 
 const path = window.location.pathname.replace(/\/+$/, '') || '/'
-const outputMatch = path.match(/^\/out\/([^/]+)$/)
+const mapPage = path === '/map' || path.startsWith('/map/')
+const outputMatch = mapPage ? null : path.match(/^\/out\/([^/]+)$/)
 const outputId = outputMatch ? decodeURIComponent(outputMatch[1]) : null
 const outputProject = new URLSearchParams(window.location.search).get('project')
 const page = outputId
@@ -20,4 +21,4 @@ const page = outputId
       ? <ReadmeApp />
       : <ControllerApp />
 
-createRoot(root).render(page)
+if (!mapPage) createRoot(root).render(page)

@@ -28,6 +28,8 @@ import {
   type MediaKind,
   type OscArg,
   type OscMessage,
+  type MapFile,
+  type MapSlice,
   type OutputDef,
   type OutputKind,
   type OutputLook,
@@ -49,6 +51,7 @@ import { DmxBus, type DmxChange, type DmxEndpoint } from './dmx'
 import { showLog } from './log'
 import { MidiBus } from './midi'
 import { acceptOscPress, OscListener, OscSender, type OscInArg } from './osc'
+import { assignProjectorOutputs, mapSurfaces, previewSlices, sanitizeMap, slicesForAction } from './map'
 import { type ProjectLibrary } from './projects'
 import { readCueList } from './store'
 
@@ -72,6 +75,7 @@ const EDIT_TYPES = new Set<ClientMessage['type']>([
   'addAction',
   'updateAction',
   'removeAction',
+  'saveMap',
   'undo',
   'redo',
 ])
@@ -108,7 +112,7 @@ interface SocketLike {
 interface Conn {
   id: string
   ws: SocketLike
-  role: 'pending' | 'controller' | 'output'
+  role: 'pending' | 'controller' | 'output' | 'mapper'
   name: string
   /** Stable id for the browser tab that owns this connection. */
   clientId: string | null
@@ -123,6 +127,9 @@ interface Conn {
 interface Room {
   id: string
   revision: number
+  mapRevision: number
+  /** Editor audition (live preview) is painting outputs; turning it off restores house looks. */
+  mapAuditionActive: boolean
   autoTimer: ReturnType<typeof setTimeout> | null
   fadeTimer: ReturnType<typeof setTimeout> | null
   fadingUntil: number | null
@@ -404,6 +411,9 @@ export class Hub {
       case 'removeAction':
         this.removeAction(msg.cueId, msg.actionId)
         return
+      case 'saveMap':
+        this.saveMap(conn, msg)
+        return
       default:
         return
     }
@@ -427,6 +437,18 @@ export class Hub {
         this.enter(this.ensureRoom(requested), () => this.broadcastState())
         return
       }
+    } else if (msg.role === 'mapper') {
+      conn.role = 'mapper'
+      conn.clientId = msg.clientId ?? null
+      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
+      conn.projectId = requested
+      showLog.info('mapper joined')
+      const join = () => {
+        this.send(conn, this.mapMessage())
+      }
+      if (requested !== this.room.id) this.enter(this.ensureRoom(requested), join)
+      else join()
+      return
     } else {
       conn.role = 'output'
       conn.outputId = msg.outputId
@@ -434,7 +456,7 @@ export class Hub {
       conn.projectId = requested
       showLog.info(`output joined: ${msg.outputId}`)
       const join = () => {
-        this.send(conn, { type: 'sync', look: this.data.looks[msg.outputId] ?? null })
+        this.send(conn, this.syncMessage(msg.outputId))
         this.sendArm(conn)
         this.broadcastState()
       }
@@ -521,7 +543,7 @@ export class Hub {
       this.sent.delete(outputId)
       const output = this.data.outputs.find((item) => item.id === outputId)
       if (!output) continue
-      if (outputKindOf(output) === 'screen') this.sendOutput(outputId, { type: 'panic' })
+      if (outputKindOf(output) === 'screen' || outputKindOf(output) === 'map') this.sendOutput(outputId, { type: 'panic' })
       else if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) {
         for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
       }
@@ -536,8 +558,13 @@ export class Hub {
     chain.add(cue.id)
     const groups = new Map<string, CueAction[]>()
     const controls: CueAction[] = []
+    const mapActions: CueAction[] = []
     const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
     for (const source of sources) for (const action of source.actions) {
+      if (action.kind === 'map') {
+        mapActions.push(action)
+        continue
+      }
       if (isCueControl(action.kind)) {
         controls.push(action)
         continue
@@ -574,6 +601,33 @@ export class Hub {
       if (next) this.data.looks[outputId] = next
       else delete this.data.looks[outputId]
       this.sendOutput(outputId, { type: 'fire', cueId: cue.id, goAt, actions })
+    }
+    const map = this.store.readMap()
+    const mapHits = new Map<string, { slice: MapSlice; actions: CueAction[]; action: CueAction }>()
+    for (const action of mapActions) {
+      for (const slice of slicesForAction(map, action.surfaceId, action.sceneId, this.mapMediaOf(action))) {
+        if (!this.isMapOutput(slice.outputId)) continue
+        mapHits.set(slice.outputId, { slice, actions: [action], action })
+      }
+    }
+    for (const [outputId, hit] of mapHits) {
+      const output = this.data.outputs.find((item) => item.id === outputId)
+      if (!output) continue
+      if (!fired.includes(output.name)) fired.push(output.name)
+      const lookMap: NonNullable<OutputLook['map']> = { surfaceId: hit.slice.surfaceId }
+      if (hit.slice.sceneId) lookMap.sceneId = hit.slice.sceneId
+      if (hit.action.src) {
+        lookMap.src = hit.action.src
+        if (hit.action.fileName) lookMap.fileName = hit.action.fileName
+      }
+      this.data.looks[outputId] = {
+        cueId: cue.id,
+        goAt,
+        visual: null,
+        audio: null,
+        map: lookMap,
+      }
+      this.sendOutput(outputId, { type: 'fire', cueId: cue.id, goAt, actions: hit.actions, mapSlice: hit.slice })
     }
     for (const action of controls) {
       if (action.kind !== 'playCue' || !action.targetCueId || chain.has(action.targetCueId)) continue
@@ -997,6 +1051,92 @@ export class Hub {
     if (changed) this.commit()
   }
 
+  private saveMap(conn: Conn, msg: Extract<ClientMessage, { type: 'saveMap' }>): void {
+    if (conn.role !== 'mapper' && conn.role !== 'controller') return
+    const clean = sanitizeMap(msg.map)
+    if (!clean) {
+      this.reject(conn, 'Map is not valid')
+      return
+    }
+    const assigned = assignProjectorOutputs(clean, this.data.outputs, () => randomUUID())
+    const removed = new Set(assigned.removedOutputIds)
+    this.data.outputs = assigned.outputs
+    for (const id of removed) {
+      delete this.data.looks[id]
+      this.sent.delete(id)
+    }
+    if (removed.size > 0) {
+      for (const cue of this.data.cues) {
+        const next = cue.actions.filter((action) => !removed.has(action.outputId))
+        if (next.length !== cue.actions.length) cue.actions = next
+      }
+    }
+    this.store.writeMap(assigned.map)
+    this.room.mapRevision += 1
+    this.commit({ arm: true })
+    this.publishMap(assigned.map)
+    // Audition (preview) paints outputs without updating looks / standby.
+    // Turning it off restores whatever the house GO last left on each map output.
+    if (msg.preview) {
+      this.room.mapAuditionActive = true
+      this.pushMapPreview(assigned.map)
+    } else if (this.room.mapAuditionActive) {
+      this.room.mapAuditionActive = false
+      this.restoreMapHouseLooks()
+    }
+  }
+
+  private mapMessage(map: MapFile = this.store.readMap()): Extract<ServerMessage, { type: 'map' }> {
+    return {
+      type: 'map',
+      map,
+      revision: this.room.mapRevision,
+      library: structuredClone(this.data.library),
+    }
+  }
+
+  private publishMap(map: MapFile): void {
+    const revision = this.room.mapRevision
+    const surfaces = mapSurfaces(map)
+    const forMapper = this.mapMessage(map)
+    for (const conn of this.conns) {
+      if (conn.role === 'controller' && conn.projectId === this.room.id) {
+        this.send(conn, { type: 'mapUpdated', revision, surfaces })
+      }
+      if (conn.role === 'mapper' && conn.projectId === this.room.id) {
+        this.send(conn, forMapper)
+      }
+    }
+  }
+
+  /** Library uploads/deletes land in show.library; mappers need the same list. */
+  private pushLibraryToMappers(): void {
+    const msg = this.mapMessage()
+    for (const conn of this.conns) {
+      if (conn.role === 'mapper' && conn.projectId === this.room.id) this.send(conn, msg)
+    }
+  }
+
+  private pushMapPreview(map: MapFile): void {
+    for (const slice of previewSlices(map)) {
+      if (!this.isMapOutput(slice.outputId)) continue
+      this.sendOutput(slice.outputId, { type: 'preview', mapSlice: slice })
+    }
+  }
+
+  /** After audition ends, re-sync each map output to its stored house look. */
+  private restoreMapHouseLooks(): void {
+    for (const output of this.data.outputs) {
+      if (outputKindOf(output) !== 'map') continue
+      this.sendOutput(output.id, this.syncMessage(output.id))
+    }
+  }
+
+  private mapMediaOf(action: CueAction): { src?: string | null; fileName?: string | null } | undefined {
+    if (!action.src) return undefined
+    return { src: action.src, fileName: action.fileName ?? null }
+  }
+
   private addAction(cueId: string, outputId: string, kind: CueAction['kind']): void {
     const cue = this.cue(cueId)
     if (!cue || cue.role === 'group') return
@@ -1006,6 +1146,11 @@ export class Hub {
       const target = this.data.cues.slice(index + 1).find((item) => item.id !== cue.id) ?? this.data.cues.find((item) => item.id !== cue.id)
       if (target) action.targetCueId = target.id
       cue.actions.push(action)
+      this.commit({ arm: true })
+      return
+    }
+    if (kind === 'map') {
+      cue.actions.push({ id: randomUUID(), outputId: '', kind: 'map' })
       this.commit({ arm: true })
       return
     }
@@ -1022,7 +1167,8 @@ export class Hub {
     const action = cue?.actions.find((item) => item.id === actionId)
     if (!cue || !action) return
     const control = isCueControl(action.kind)
-    if (patch.outputId && !control) {
+    const mapped = action.kind === 'map'
+    if (patch.outputId && !control && !mapped) {
       const output = this.data.outputs.find((item) => item.id === patch.outputId)
       if (output) {
         action.outputId = output.id
@@ -1038,6 +1184,26 @@ export class Hub {
       if ('targetCueId' in patch) {
         if (!patch.targetCueId) delete action.targetCueId
         else if (patch.targetCueId !== cue.id && this.cue(patch.targetCueId)) action.targetCueId = patch.targetCueId
+      }
+      this.commit({ arm: true })
+      return
+    }
+    if (mapped) {
+      if ('surfaceId' in patch) {
+        if (patch.surfaceId) action.surfaceId = patch.surfaceId
+        else delete action.surfaceId
+      }
+      if ('sceneId' in patch) {
+        if (patch.sceneId) action.sceneId = patch.sceneId
+        else delete action.sceneId
+      }
+      if ('src' in patch) {
+        if (patch.src) action.src = canonicalMediaSrc(patch.src)
+        else delete action.src
+      }
+      if ('fileName' in patch) {
+        if (patch.fileName) action.fileName = patch.fileName
+        else delete action.fileName
       }
       this.commit({ arm: true })
       return
@@ -1125,6 +1291,8 @@ export class Hub {
     delete action.durationMs
     delete action.titleText
     delete action.targetCueId
+    delete action.surfaceId
+    delete action.sceneId
     if (kind === 'video' || kind === 'audio') {
       action.loop = false
       action.volume = 1
@@ -1344,7 +1512,7 @@ export class Hub {
       this.sent.delete(outputId)
       const output = this.data.outputs.find((item) => item.id === outputId)
       if (!output) continue
-      if (outputKindOf(output) === 'screen') this.sendOutput(outputId, { type: 'panic' })
+      if (outputKindOf(output) === 'screen' || outputKindOf(output) === 'map') this.sendOutput(outputId, { type: 'panic' })
       else if (outputKindOf(output) === 'midi' && output.midiPort && this.midiPorts.includes(output.midiPort)) {
         for (const message of midiPanicBytes()) this.midi.send(output.midiPort, message)
       }
@@ -1502,7 +1670,50 @@ export class Hub {
     const cue = this.cue(cueId)
     if (!cue) return []
     const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
-    return sources.flatMap((item) => item.actions.filter((action) => action.outputId === outputId))
+    const map = this.store.readMap()
+    return sources.flatMap((item) =>
+      item.actions.filter((action) => {
+        if (action.outputId === outputId) return true
+        if (action.kind !== 'map' || !this.isMapOutput(outputId)) return false
+        return slicesForAction(map, action.surfaceId, action.sceneId, this.mapMediaOf(action)).some((slice) => slice.outputId === outputId)
+      }),
+    )
+  }
+
+  private isMapOutput(outputId: string): boolean {
+    const output = this.data.outputs.find((item) => item.id === outputId)
+    return !!output && outputKindOf(output) === 'map'
+  }
+
+  /** Last map slice in the standby cue that lands on this output. */
+  private standbySlice(outputId: string): MapSlice | null {
+    const cueId = this.data.standbyCueId
+    const cue = cueId ? this.cue(cueId) : undefined
+    if (!cue || !this.isMapOutput(outputId)) return null
+    const sources = cue.role === 'group' ? this.data.cues.filter((item) => item.parentId === cue.id) : [cue]
+    const map = this.store.readMap()
+    let found: MapSlice | null = null
+    for (const source of sources) {
+      for (const action of source.actions) {
+        if (action.kind !== 'map') continue
+        const slice = slicesForAction(map, action.surfaceId, action.sceneId, this.mapMediaOf(action)).find((item) => item.outputId === outputId)
+        if (slice) found = slice
+      }
+    }
+    return found
+  }
+
+  /** Rebuild the slice a stored map look should show from the current map.json. */
+  private sliceForLook(outputId: string, look: OutputLook | null): MapSlice | null {
+    if (!look?.map || !this.isMapOutput(outputId)) return null
+    const media = look.map.src ? { src: look.map.src, fileName: look.map.fileName ?? null } : undefined
+    return slicesForAction(this.store.readMap(), look.map.surfaceId, look.map.sceneId ?? undefined, media).find((slice) => slice.outputId === outputId) ?? null
+  }
+
+  private syncMessage(outputId: string): ServerMessage {
+    const look = this.data.looks[outputId] ?? null
+    if (!this.isMapOutput(outputId)) return { type: 'sync', look }
+    return { type: 'sync', look, mapSlice: this.sliceForLook(outputId, look) }
   }
 
   private armStatus(conn: Conn, msg: Extract<ClientMessage, { type: 'armStatus' }>): void {
@@ -1517,9 +1728,11 @@ export class Hub {
     if (conn.role !== 'output' || !conn.outputId) return
     const cueId = this.data.standbyCueId
     const actions = this.actionsFor(conn.outputId, cueId)
+    const mapSlice = this.standbySlice(conn.outputId)
     conn.armCueId = cueId
     conn.armReady = actions.length === 0
-    this.send(conn, { type: 'arm', cueId, actions })
+    if (mapSlice) this.send(conn, { type: 'arm', cueId, actions, mapSlice })
+    else this.send(conn, { type: 'arm', cueId, actions })
   }
 
   private armAll(): void {
@@ -1749,6 +1962,18 @@ export class Hub {
     })
   }
 
+  renameMedia(id: string, fileName: string, clientId?: string | null): { asset: MediaAsset } | { error: string } {
+    const projectId = this.resolveProject(clientId)
+    if (!projectId) return { error: 'Open your project on this client first' }
+    return this.enter(this.ensureRoom(projectId), () => {
+      if (this.data.locked) return { error: 'Show is locked' }
+      const result = this.store.renameMedia(id, fileName)
+      if (typeof result === 'string') return { error: result }
+      this.publish()
+      return { asset: result }
+    })
+  }
+
   prepareImport(): { id: string; mediaDir: string } {
     return this.store.prepareImport()
   }
@@ -1757,8 +1982,8 @@ export class Hub {
     this.store.abortImport(id)
   }
 
-  finishImport(id: string, raw: unknown, clientId?: string | null): { id: string; name: string } {
-    const info = this.store.commitImport(id, raw)
+  finishImport(id: string, raw: unknown, clientId?: string | null, map?: unknown): { id: string; name: string } {
+    const info = this.store.commitImport(id, raw, map)
     const opened = this.openProject(info.id, clientId)
     if (opened !== 'ok') this.broadcastAll()
     return info
@@ -1785,10 +2010,19 @@ export class Hub {
   private resolveProject(clientId?: string | null): string | null {
     const controllers = this.conns.filter((conn) => conn.role === 'controller')
     const targets = this.controllersFor(clientId, controllers)
-    if (clientId && controllers.length > 1 && targets.length === 0) return null
     const picked = targets.find((conn) => conn.projectId)?.projectId
     if (picked && this.store.has(picked)) return picked
+    if (clientId) {
+      const mapper = this.conns.find((conn) => conn.role === 'mapper' && conn.clientId === clientId && conn.projectId)
+      if (mapper?.projectId && this.store.has(mapper.projectId)) return mapper.projectId
+    }
+    if (clientId && controllers.length > 1 && targets.length === 0) return null
     if (controllers.length > 1) return null
+    if (controllers.length === 1 && controllers[0].projectId && this.store.has(controllers[0].projectId)) {
+      return controllers[0].projectId
+    }
+    const mappers = this.conns.filter((conn) => conn.role === 'mapper' && conn.projectId && this.store.has(conn.projectId))
+    if (controllers.length === 0 && mappers.length === 1) return mappers[0].projectId
     return this.store.activeId
   }
 
@@ -1825,6 +2059,8 @@ export class Hub {
     return {
       id,
       revision: 1,
+      mapRevision: 1,
+      mapAuditionActive: false,
       autoTimer: null,
       fadeTimer: null,
       fadingUntil: null,
@@ -1929,7 +2165,7 @@ export class Hub {
     for (const conn of this.conns) {
       if (conn.role !== 'output' || conn.projectId !== this.room.id || !conn.outputId) continue
       if (this.data.outputs.some((output) => output.id === conn.outputId)) {
-        this.send(conn, { type: 'sync', look: this.data.looks[conn.outputId] ?? null })
+        this.send(conn, this.syncMessage(conn.outputId))
       }
       this.sendArm(conn)
     }
@@ -1939,6 +2175,7 @@ export class Hub {
     this.rememberEdit()
     this.revision += 1
     this.broadcastState()
+    this.pushLibraryToMappers()
   }
 
   snapshot(): { show: ShowFile; live: LiveSnapshot } {
@@ -1982,6 +2219,8 @@ export class Hub {
         houseProjectId: this.store.activeId,
         canUndo: this.room.history.undo.length > 0,
         canRedo: this.room.history.redo.length > 0,
+        mapRevision: this.room.mapRevision,
+        surfaces: mapSurfaces(this.store.readMap()),
       },
     }
   }
@@ -1990,7 +2229,7 @@ export class Hub {
     const { show, live } = this.snapshot()
     const msg: ServerMessage = { type: 'state', show, live, serverNow: Date.now() }
     for (const conn of this.conns) {
-      if (conn.projectId === this.room.id) this.send(conn, msg)
+      if (conn.role !== 'mapper' && conn.projectId === this.room.id) this.send(conn, msg)
     }
   }
 
@@ -2037,6 +2276,24 @@ function scopeLook(projectId: string, look: OutputLook | null): void {
   if (!look) return
   if (look.visual) scopeAction(projectId, look.visual)
   if (look.audio) scopeAction(projectId, look.audio)
+  if (look.map?.src) look.map.src = scopeSrc(projectId, look.map.src) ?? look.map.src
+}
+
+function scopeMapSlice(projectId: string, slice: MapSlice | null | undefined): void {
+  if (!slice || !Array.isArray(slice.layers)) return
+  for (const layer of slice.layers) {
+    if (!layer || typeof layer !== 'object' || Array.isArray(layer)) continue
+    const record = layer as Record<string, unknown>
+    if (typeof record.src === 'string' && record.src.startsWith('/media/')) {
+      record.src = scopeSrc(projectId, record.src) ?? record.src
+    }
+    if (record.mask && typeof record.mask === 'object' && !Array.isArray(record.mask)) {
+      const mask = record.mask as Record<string, unknown>
+      if (typeof mask.src === 'string' && mask.src.startsWith('/media/')) {
+        mask.src = scopeSrc(projectId, mask.src) ?? mask.src
+      }
+    }
+  }
 }
 
 function scopeShow(projectId: string, show: ShowFile): void {
@@ -2045,14 +2302,31 @@ function scopeShow(projectId: string, show: ShowFile): void {
 }
 
 function scopeServerMessage(projectId: string, msg: ServerMessage): ServerMessage {
-  if (msg.type !== 'state' && msg.type !== 'arm' && msg.type !== 'fire' && msg.type !== 'sync') return msg
+  if (
+    msg.type !== 'state' &&
+    msg.type !== 'arm' &&
+    msg.type !== 'fire' &&
+    msg.type !== 'sync' &&
+    msg.type !== 'preview' &&
+    msg.type !== 'map'
+  ) {
+    return msg
+  }
   const copy = structuredClone(msg)
   if (copy.type === 'state') {
     scopeShow(projectId, copy.show)
     for (const look of Object.values(copy.live.looks)) scopeLook(projectId, look)
   } else if (copy.type === 'arm' || copy.type === 'fire') {
     for (const action of copy.actions) scopeAction(projectId, action)
-  } else if (copy.type === 'sync') scopeLook(projectId, copy.look)
+    if ('mapSlice' in copy) scopeMapSlice(projectId, copy.mapSlice)
+  } else if (copy.type === 'sync') {
+    scopeLook(projectId, copy.look)
+    scopeMapSlice(projectId, copy.mapSlice)
+  } else if (copy.type === 'preview') {
+    scopeMapSlice(projectId, copy.mapSlice)
+  } else if (copy.type === 'map' && copy.library) {
+    for (const asset of copy.library) asset.src = scopeSrc(projectId, asset.src) ?? asset.src
+  }
   return copy
 }
 

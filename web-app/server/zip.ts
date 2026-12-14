@@ -125,13 +125,14 @@ interface CdEntry {
   localOffset: number
 }
 
-function classify(name: string): 'project' | 'show' | { file: string } | null {
+function classify(name: string): 'project' | 'show' | 'map' | { file: string } | null {
   const parts = name.replace(/\\/g, '/').split('/').filter(Boolean)
   if (parts.some((part) => part === '..' || part === '.' || part === '__MACOSX' || part.startsWith('.'))) return null
   const file = parts[parts.length - 1]
   if (!file) return null
   if (file === 'synclab-project.json') return parts.length <= 2 ? 'project' : null
   if (file === 'show.json') return parts.length <= 2 ? 'show' : null
+  if (file === 'map.json') return parts.length <= 2 ? 'map' : null
   if (parts.length < 2 || parts[parts.length - 2] !== 'media') return null
   if (file !== path.basename(file) || !mediaKindOf(file)) return null
   if (file.length > 180) return null
@@ -209,8 +210,13 @@ async function writeEntry(zipPath: string, start: number, compSize: number, meth
   await pipeline(input, createInflateRaw(), output)
 }
 
-/** Writes media files into `mediaDir` and returns the project JSON. */
-export async function extractProjectZip(zipPath: string, mediaDir: string): Promise<Buffer> {
+export interface ExtractedProject {
+  project: Buffer
+  map: Buffer | null
+}
+
+/** Writes media files into `mediaDir` and returns the project JSON plus map.json when the zip has one. */
+export async function extractProjectZip(zipPath: string, mediaDir: string): Promise<ExtractedProject> {
   const stat = await fs.promises.stat(zipPath)
   const file = await fs.promises.open(zipPath, 'r')
   try {
@@ -221,6 +227,7 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
     const entries = parseCentral(central, eocd.count)
     let project: Buffer | null = null
     let legacy: Buffer | null = null
+    let map: Buffer | null = null
     const seen = new Set<string>()
     for (const entry of entries) {
       const kind = classify(entry.name)
@@ -234,10 +241,11 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
       const nameLen = header.readUInt16LE(26)
       const extraLen = header.readUInt16LE(28)
       const dataStart = entry.localOffset + 30 + nameLen + extraLen
-      if (kind === 'project' || kind === 'show') {
+      if (kind === 'project' || kind === 'show' || kind === 'map') {
         const bytes = await readEntry(zipPath, dataStart, entry.compSize, entry.method)
         if (kind === 'project') project = bytes
-        else legacy = bytes
+        else if (kind === 'show') legacy = bytes
+        else map = bytes
         continue
       }
       if (seen.has(kind.file)) throw new Error('This file is not a PLab project')
@@ -247,7 +255,7 @@ export async function extractProjectZip(zipPath: string, mediaDir: string): Prom
     }
     const json = project ?? legacy
     if (!json) throw new Error('This file is not a PLab project')
-    return json
+    return { project: json, map }
   } finally {
     await file.close()
   }

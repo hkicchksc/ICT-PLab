@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { clipText, type MediaAsset, type ProjectInfo } from '../shared/protocol'
+import { clipText, type MapFile, type MediaAsset, type ProjectInfo } from '../shared/protocol'
+import { emptyMap, sanitizeMap } from './map'
 import { mediaIdFor, mediaKindOf } from './media-files'
 import { defaultShow, sanitizeShow, ShowStore, type Persisted } from './store'
 import type { ZipSource } from './zip'
@@ -38,6 +39,16 @@ function sameLibrary(a: MediaAsset[], b: MediaAsset[]): boolean {
       item.bytes === other.bytes
     )
   })
+}
+
+function readMapFile(file: string): MapFile {
+  if (!fs.existsSync(file)) return emptyMap()
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return sanitizeMap(parsed) ?? emptyMap()
+  } catch {
+    return emptyMap()
+  }
 }
 
 function fileHints(data: Persisted): Map<string, string> {
@@ -93,6 +104,7 @@ export function unwrapProject(value: unknown): unknown {
 export class ProjectLibrary {
   private catalog: Catalog = { activeId: '', projects: [] }
   private readonly loaded = new Map<string, ShowStore>()
+  private readonly maps = new Map<string, MapFile>()
   /** Project whose files `data`, `save`, and `mediaDir` currently use. */
   private focusId = ''
 
@@ -151,6 +163,25 @@ export class ProjectLibrary {
     this.rememberName(id, store.data.name)
   }
 
+  /** map.json beside show.json. A missing file is an empty projector map. */
+  readMap(): MapFile {
+    const id = this.focusedId()
+    const cached = this.maps.get(id)
+    if (cached) return cached
+    const loaded = readMapFile(this.mapPath(id))
+    this.maps.set(id, loaded)
+    return loaded
+  }
+
+  writeMap(map: MapFile): void {
+    const id = this.focusedId()
+    const clean = sanitizeMap(map) ?? emptyMap()
+    this.maps.set(id, clean)
+    const file = this.mapPath(id)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify(clean, null, 2))
+  }
+
   open(id: string): boolean {
     if (!this.has(id)) return false
     if (id !== this.catalog.activeId) {
@@ -188,6 +219,7 @@ export class ProjectLibrary {
     fs.rmSync(this.projectDir(id), { recursive: true, force: true })
     this.catalog.projects.splice(index, 1)
     this.loaded.delete(id)
+    this.maps.delete(id)
     if (this.focusId === id) this.focusId = ''
     if (!wasActive) {
       this.writeCatalog()
@@ -233,6 +265,28 @@ export class ProjectLibrary {
     this.data.library = this.data.library.filter((item) => item.id !== id)
     this.save()
     return null
+  }
+
+  /** Display name only — id and /media src stay so cues and map keep working. */
+  renameMedia(id: string, fileName: string): MediaAsset | string {
+    const asset = this.data.library.find((item) => item.id === id)
+    if (!asset) return 'File not found'
+    const next = clipText(fileName, 180)
+    if (!next) return 'Name is required'
+    if (next === asset.fileName) return asset
+    asset.fileName = next
+    for (const cue of this.data.cues) {
+      for (const action of cue.actions) {
+        if (action.src === asset.src) action.fileName = next
+      }
+    }
+    for (const look of Object.values(this.data.looks)) {
+      if (look.visual?.src === asset.src) look.visual.fileName = next
+      if (look.audio?.src === asset.src) look.audio.fileName = next
+    }
+    this.data.library.sort((a, b) => a.fileName.localeCompare(b.fileName) || a.id.localeCompare(b.id))
+    this.save()
+    return asset
   }
 
   parkMedia(src: string): void {
@@ -282,6 +336,10 @@ export class ProjectLibrary {
     const show = JSON.parse(fs.readFileSync(showPath, 'utf8')) as unknown
     const json = Buffer.from(JSON.stringify({ format: 'synclab-project', version: 1, show }, null, 2))
     const entries: ZipSource[] = [{ name: 'synclab-project.json', data: json }]
+    const mapPath = path.join(this.projectDir(id), 'map.json')
+    if (fs.existsSync(mapPath) && fs.statSync(mapPath).isFile()) {
+      entries.push({ name: 'map.json', filePath: mapPath })
+    }
     const mediaDir = path.join(this.projectDir(id), 'media')
     if (fs.existsSync(mediaDir)) {
       for (const file of fs.readdirSync(mediaDir)) {
@@ -305,12 +363,18 @@ export class ProjectLibrary {
     fs.rmSync(this.projectDir(id), { recursive: true, force: true })
   }
 
-  commitImport(id: string, raw: unknown): ProjectInfo {
+  commitImport(id: string, raw: unknown, map?: unknown): ProjectInfo {
     if (!ID_OK.test(id)) throw new Error('This file is not a PLab project')
     const show = sanitizeShow(unwrapProject(raw))
     const dir = this.projectDir(id)
     fs.mkdirSync(path.join(dir, 'media'), { recursive: true })
     fs.writeFileSync(path.join(dir, 'show.json'), JSON.stringify(show, null, 2))
+    if (map !== undefined && map !== null) {
+      const clean = sanitizeMap(map)
+      if (!clean) throw new Error('This file is not a PLab project')
+      fs.writeFileSync(path.join(dir, 'map.json'), JSON.stringify(clean, null, 2))
+      this.maps.set(id, clean)
+    }
     const store = this.load(id)
     store.save()
     const info = { id, name: store.data.name }
@@ -430,6 +494,10 @@ export class ProjectLibrary {
     const full = path.resolve(dir, base)
     if (full !== dir && !full.startsWith(dir + path.sep)) return null
     return full
+  }
+
+  private mapPath(id: string): string {
+    return path.join(this.projectDir(id), 'map.json')
   }
 
   private projectDir(id: string): string {

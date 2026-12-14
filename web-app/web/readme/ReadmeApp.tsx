@@ -11,21 +11,22 @@ interface Section {
 const copy: Record<Locale, { title: string; lede: string; sections: Section[] }> = {
   en: {
     title: 'PLab',
-    lede: 'A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, or web page together, on one server clock.',
+    lede: 'A LAN show-control app. Several computers share one cue list and press GO. The machines opened as outputs play the targeted image, video, audio, web page, or Screen Mapping scene together, on one server clock.',
     sections: [
       {
         heading: 'Roles',
         bullets: [
           'Show server. One Node process. It stores the show, serves uploaded media, and is the only writer of live state.',
           'Controller. Any number of browsers on /. Shared cue list, cue editor, GO, and panic. Each operator sets a display name so the others can see who is connected.',
-          'Output. Any number of browsers on /out/<output-id>, usually fullscreen on the show machines. Every machine opened on the same URL plays the same thing, so a spare laptop can mirror a screen.',
+          'Output. Any number of browsers on /out/<output-id>, usually fullscreen on the show machines. Every machine opened on the same URL plays the same thing, so a spare laptop can mirror a screen. A Screen Mapping output is one projector: open its address the same way as a screen.',
+          'Screen Mapping editor. A browser on /map (PLab favicon). It edits the projector layout for the open project and uses the same Library as the controller. Soft-edge blend gamma, greyscale stage masks, and Audition (preview on the projectors without GO) live there.',
         ],
       },
       {
         heading: 'What a cue does',
         paragraphs: [
           'A show is an ordered list. One cue is standby: the cue GO will fire. After it fires, the next cue becomes standby. Double-click a cue, or use Standby in the inspector, to move the pointer.',
-          'Each cue has a name and one or more actions. An action targets one output and is an image, video, audio, web page, title, fade, or blackout. A cue can also play or stop another cue. Play starts that cue at the same moment. Stop cuts it before this cue\'s own actions. Standby stays put.',
+          'Each cue has a name and one or more actions. An action targets one output — or, for Screen Mapping, a surface and a scene (or Library media on that surface) — and is an image, video, audio, web page, blackout, DMX, or Screen Mapping. A cue can also play or stop another cue. Play starts that cue at the same moment. Stop cuts it before this cue\'s own actions. Standby stays put.',
           'One GO applies every action in the cue at the same instant. An output the cue does not mention keeps what it is already showing.',
           'When standby changes, each involved output arms: it fetches and decodes the file, or loads the page, before GO. The controller shows which outputs are still loading or offline. GO is still allowed if a machine is late; that machine starts as soon as it can.',
           'Panic clears every output and stops sound. The standby pointer stays where it is. A machine that refreshes or rejoins receives the current look and catches up.',
@@ -36,7 +37,7 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         heading: 'Using a show',
         steps: [
           'Open the controller and set your name in the top bar.',
-          'Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen.',
+          'Add outputs (for example Video, Audio) and open each address on the machine that should play it. Click the output page once to allow audio and fullscreen. Screen Mapping editor opens /map. Saving there creates a Screen Mapping output for each projector. A Screen Mapping action picks the surface and a scene, or Library media on that surface. Audition paints the projectors without GO or moving standby.',
           'Add cues. In the inspector, add an action, pick the output and the kind, then upload a file or paste a web URL. Image, video, and audio uploads are limited to 1 GB.',
           'Select the standby cue. GO or Space fires it. Arrow keys move the selection, S sets standby, P plays the selected cue without advancing standby. Open Settings to change those shortcuts or to show and hide panels. The first of two simultaneous GO presses wins. Undo and Redo (Ctrl+Z and Ctrl+Y) step through cue, output, and library edits. GO, standby, panic, and the lock are left as they are.',
           'Panic blacks out every output and stops audio without moving standby. In Outputs, under OSC Panic & Hard stop, you can list address patterns that Panic and Hard stop send to every OSC output. Open Logs for a live view of show-server activity.',
@@ -47,8 +48,8 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         paragraphs: [
           'Drag the handles between the cue list, cue settings, and outputs columns to resize them. Hide on a panel collapses it; restore from the top bar or Settings. Layout and shortcuts are stored in this browser.',
           'Projects in the top bar lists every show on this server. Use a separate project for each client or venue. New project starts another cue list. Opening one stops the outputs, then they catch up to that project\'s saved look. The show name is the project name. Each client keeps its own open project.',
-          'Export downloads a .synclab.zip of the open project: the cue list plus every file in its library. Import adds that zip, or a show.json on its own, as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.',
-          'Each project has a Library under the outputs. Add a file there, or upload it from a cue. An image, video, or audio action can then pick that file again.',
+          'Export downloads a .synclab.zip of the open project: the cue list, map.json when present, and every file in its library. Import adds that zip, or a show.json on its own, as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.',
+          'Each project has a Library under the outputs. Add a file there, or upload it from a cue or the Screen Mapping editor sidebar — both share the same list. Click a Library name to rename it. An image, video, or audio action — and a Screen Mapping action\'s optional media — can pick that file again.',
         ],
       },
       {
@@ -75,21 +76,22 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
   },
   'zh-Hant': {
     title: 'PLab',
-    lede: '區域網路用的節目控制程式。幾台電腦共用一份提示清單，一起按 GO。開成輸出的機器會依照同一台伺服器的時鐘，一起播放指定的圖片、影片、音訊或網頁。',
+    lede: '區域網路用的節目控制程式。幾台電腦共用一份提示清單，一起按 GO。開成輸出的機器會依照同一台伺服器的時鐘，一起播放指定的圖片、影片、音訊、網頁或螢幕映射場景。',
     sections: [
       {
         heading: '角色',
         bullets: [
           '節目伺服器。一個 Node 行程。它存放節目、提供上傳的媒體，也是唯一會寫入即時狀態的一方。',
           '控制台。任意數量的瀏覽器開在 /。共用提示清單、提示編輯、GO 與全黑。每位操作者設定顯示名稱，其他人就能看到誰連著。',
-          '輸出。任意數量的瀏覽器開在 /out/<輸出 id>，通常在演出機器上全螢幕。同一網址的每台機器播同一件事，所以備用筆電可以鏡射一個畫面。',
+          '輸出。任意數量的瀏覽器開在 /out/<輸出 id>，通常在演出機器上全螢幕。同一網址的每台機器播同一件事，所以備用筆電可以鏡射一個畫面。螢幕映射輸出是一台投影機：用和畫面輸出一樣的方式開它的位址。',
+          '螢幕映射編輯器。瀏覽器開在 /map（PLab 圖示）。它編輯目前專案的投影機佈局，並和控制台共用同一個媒體庫。軟邊混合 gamma、灰階舞台遮罩，以及 Audition（不按 GO、不改待命，直接在投影機預覽）都在這裡。',
         ],
       },
       {
         heading: '提示做什麼',
         paragraphs: [
           '節目是一份有順序的清單。其中一個提示是待命：GO 會發射它。發射之後，下一個提示變成待命。在提示上雙擊，或在檢視器按「設為待命」，可以移動這個指標。',
-          '每個提示有名稱，以及一個或多個動作。動作指向一個輸出，可以是圖片、影片、音訊、網頁、標題、淡變或黑場。提示也可以播放或停止另一個提示。播放會在同一時刻啟動那個提示。停止會在這個提示自己的動作之前切斷它。待命留在原位。',
+          '每個提示有名稱，以及一個或多個動作。動作指向一個輸出；螢幕映射則指定表面和場景（或該表面上的媒體庫檔案），可以是圖片、影片、音訊、網頁、黑場、DMX 或螢幕映射。提示也可以播放或停止另一個提示。播放會在同一時刻啟動那個提示。停止會在這個提示自己的動作之前切斷它。待命留在原位。',
           '一次 GO 會在同一瞬間套用提示裡的每個動作。這個提示沒有提到的輸出，維持它已經在顯示的內容。',
           '待命改變時，相關的輸出會先預備：在 GO 之前抓取並解碼檔案，或載入網頁。控制台會顯示哪些輸出還在載入或離線。機器來不及也仍然可以按 GO；那台機器準備好就立刻開始。',
           '全黑會清空每個輸出並停止聲音。待命指標留在原位。重新整理或重新加入的機器會收到目前的畫面並追趕上來。',
@@ -100,7 +102,7 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         heading: '使用一個節目',
         steps: [
           '開啟控制台，在上方列設定你的名稱。',
-          '新增輸出（例如影片、音訊），在應該播放的機器上開啟每個位址。在輸出頁面按一下，允許聲音與全螢幕。',
+          '新增輸出（例如影片、音訊），在應該播放的機器上開啟每個位址。在輸出頁面按一下，允許聲音與全螢幕。螢幕映射編輯器開在 /map。在那裡儲存會為每台投影機建立螢幕映射輸出。螢幕映射動作選擇表面和場景，或該表面上的媒體庫檔案。Audition 會在投影機上預覽，不按 GO、也不移動待命。',
           '新增提示。在檢視器新增動作，選擇輸出和種類，然後上傳檔案或貼上網頁網址。圖片、影片和音訊的上傳上限是 1 GB。',
           '選好待命提示。GO 或空白鍵會發射它。方向鍵移動選取，S 設為待命，P 播放選取的提示但不推進待命。開啟「設定」可改這些快捷鍵，或顯示、隱藏面板。兩次 GO 同時按下時，先到的那次生效。復原與重做（Ctrl+Z 與 Ctrl+Y）會逐步回到提示、輸出和媒體庫的編輯。GO、待命、全黑和鎖定不會被復原。',
           '全黑會讓每個輸出變黑並停止音訊，但不移動待命。在「輸出」的「OSC 全黑與硬停」可以列出全黑和硬停要送給每個 OSC 輸出的位址樣式。開啟「紀錄」可看節目伺服器的即時活動。',
@@ -111,8 +113,8 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         paragraphs: [
           '拖曳提示清單、提示設定和輸出欄之間的把手可調整寬度。面板上的「隱藏」會把它收起來；從上方列或「設定」可以叫回來。版面和快捷鍵存在這個瀏覽器裡。',
           '上方列的「專案」列出這台伺服器上的每個節目。每個客戶或場地用各自的專案。「新增專案」會開始另一份提示清單。開啟一個專案時，輸出會先停，再追上那個專案存好的畫面。節目名稱就是專案名稱。每個客戶端維持自己開啟的專案。',
-          '匯出會下載目前專案的 .synclab.zip：提示清單加上媒體庫裡的每個檔案。匯入會把那個 zip，或單獨一份 show.json，加成新專案並開啟它。刪除專案會移除它的提示和檔案。最後一個專案會留著。',
-          '每個專案在輸出下方有媒體庫。在那裡加檔案，或從提示上傳。圖片、影片或音訊動作之後可以再選同一個檔案。',
+          '匯出會下載目前專案的 .synclab.zip：提示清單、若有則含 map.json，以及媒體庫裡的每個檔案。匯入會把那個 zip，或單獨一份 show.json，加成新專案並開啟它。刪除專案會移除它的提示和檔案。最後一個專案會留著。',
+          '每個專案在輸出下方有媒體庫。在那裡加檔案，或從提示或螢幕映射編輯器側欄上傳——兩邊共用同一份清單。點媒體庫名稱可以重新命名。圖片、影片或音訊動作，以及螢幕映射動作的選用媒體，之後可以再選同一個檔案。',
         ],
       },
       {
