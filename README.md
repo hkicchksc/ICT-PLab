@@ -46,7 +46,7 @@ There are no accounts. The app is meant for a trusted LAN.
 
 ## Run in development
 
-From the repository root on macOS or Linux: `chmod +x start.sh` once, then `./start.sh dev`. Or by hand:
+From the repository root: on macOS or Linux, `chmod +x start.sh` once, then `./start.sh dev`; on Windows, `start.bat dev`. Or by hand:
 
 ```bash
 cd web-app
@@ -82,7 +82,7 @@ Open [http://localhost:8788](http://localhost:8788). The show file and uploads a
 
 ## Run a production build without Docker
 
-From the repository root on macOS or Linux: `./start.sh` (or `./start.sh prod`). Or by hand:
+From the repository root: on macOS or Linux, `./start.sh` (or `./start.sh prod`); on Windows, `start.bat` (or `start.bat prod`). Honors `PORT` if set (default **8788**). Or by hand:
 
 ```bash
 cd web-app
