@@ -8,6 +8,12 @@ import express from 'express'
 import multer from 'multer'
 import { WebSocketServer } from 'ws'
 import { isUdpPort } from '../shared/protocol'
+import {
+  clearUnlockCookieHeader,
+  normalizePassword,
+  readUnlockCookie,
+  unlockCookieHeader,
+} from './auth'
 import { Hub } from './hub'
 import { showLog } from './log'
 import { MEDIA_EXT } from './media-files'
@@ -56,6 +62,17 @@ function clientIdOf(req: express.Request): string | null {
   return raw.trim()
 }
 
+function unlockTokenOf(req: express.Request, projectId?: string | null): string | null {
+  const header = req.get('x-synclab-unlock')
+  if (header && /^[A-Za-z0-9_-]{1,200}$/.test(header.trim())) return header.trim()
+  if (projectId) return readUnlockCookie(req.get('cookie') ?? undefined, projectId)
+  return null
+}
+
+function authDenied(res: express.Response, projectId: string): void {
+  res.status(401).json({ error: 'Password required', protected: true, projectId })
+}
+
 export async function startServer(options: { port: number; host: string; dataDir: string; oscListen?: number }): Promise<RunningServer> {
   const dataDir = options.dataDir
   const projects = new ProjectLibrary(dataDir)
@@ -65,7 +82,7 @@ export async function startServer(options: { port: number; host: string; dataDir
   const upload = multer({
     storage: multer.diskStorage({
       destination: (req, _file, cb) => {
-        const dir = hub.mediaDirFor(clientIdOf(req))
+        const dir = hub.mediaDirFor(clientIdOf(req), unlockTokenOf(req))
         if (!dir) {
           cb(new Error('Open your project on this client first'), '')
           return
@@ -155,10 +172,94 @@ export async function startServer(options: { port: number; host: string; dataDir
     })
   })
 
+  app.get('/api/projects/:id/lock', (req, res) => {
+    if (!projects.has(req.params.id)) {
+      res.status(404).json({ error: 'Project not found' })
+      return
+    }
+    res.json({ id: req.params.id, protected: hub.isPasswordProtected(req.params.id) })
+  })
+
+  app.post('/api/projects/:id/unlock', (req, res, next) => {
+    void (async () => {
+      const password = normalizePassword(req.body?.password)
+      if (!password) {
+        res.status(400).json({ error: 'Password is required' })
+        return
+      }
+      const result = await hub.unlockProject(req.params.id, password)
+      if ('error' in result) {
+        res.status(result.error === 'Project not found' ? 404 : 401).json({ error: result.error })
+        return
+      }
+      res.setHeader('Set-Cookie', unlockCookieHeader(req.params.id, result.token, result.expiresAt))
+      res.json({ token: result.token, expiresAt: result.expiresAt })
+    })().catch(next)
+  })
+
+  app.put('/api/projects/:id/password', (req, res, next) => {
+    void (async () => {
+      const password = normalizePassword(req.body?.password)
+      if (!password) {
+        res.status(400).json({ error: 'Password is required' })
+        return
+      }
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : null
+      const result = await hub.setProjectPassword(req.params.id, password, {
+        clientId: clientIdOf(req),
+        unlockToken: unlockTokenOf(req, req.params.id),
+        currentPassword,
+      })
+      if ('error' in result) {
+        const status =
+          result.error === 'Project not found'
+            ? 404
+            : result.error === 'Password required'
+              ? 401
+              : result.error === 'Open the project from your own client'
+                ? 409
+                : 400
+        res.status(status).json({ error: result.error })
+        return
+      }
+      res.setHeader('Set-Cookie', unlockCookieHeader(req.params.id, result.token, result.expiresAt))
+      res.json({ ok: true, token: result.token, expiresAt: result.expiresAt, protected: true })
+    })().catch(next)
+  })
+
+  app.delete('/api/projects/:id/password', (req, res, next) => {
+    void (async () => {
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : null
+      const result = await hub.clearProjectPassword(req.params.id, {
+        clientId: clientIdOf(req),
+        unlockToken: unlockTokenOf(req, req.params.id),
+        currentPassword,
+      })
+      if ('error' in result) {
+        const status =
+          result.error === 'Project not found'
+            ? 404
+            : result.error === 'Password required'
+              ? 401
+              : result.error === 'Open the project from your own client'
+                ? 409
+                : 400
+        res.status(status).json({ error: result.error })
+        return
+      }
+      res.setHeader('Set-Cookie', clearUnlockCookieHeader(req.params.id))
+      res.json({ ok: true, protected: false })
+    })().catch(next)
+  })
+
   app.post('/api/projects/:id/open', (req, res) => {
-    const result = hub.openProject(req.params.id, clientIdOf(req))
+    const result = hub.openProject(req.params.id, clientIdOf(req), unlockTokenOf(req, req.params.id))
     if (result === 'missing') {
       res.status(404).json({ error: 'Project not found' })
+      return
+    }
+    if (result === 'auth') {
+      authDenied(res, req.params.id)
       return
     }
     if (result === 'busy') {
@@ -169,7 +270,11 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.get('/api/projects/:id/export', (req, res, next) => {
-    const bundle = hub.exportBundle(req.params.id)
+    const bundle = hub.exportBundle(req.params.id, unlockTokenOf(req, req.params.id))
+    if (bundle === 'auth') {
+      authDenied(res, req.params.id)
+      return
+    }
     if (!bundle) {
       res.status(404).json({ error: 'Project not found' })
       return
@@ -185,7 +290,11 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.delete('/api/projects/:id', (req, res) => {
-    const error = hub.deleteProject(req.params.id, clientIdOf(req))
+    const error = hub.deleteProject(req.params.id, clientIdOf(req), unlockTokenOf(req, req.params.id))
+    if (error === 'Password required') {
+      authDenied(res, req.params.id)
+      return
+    }
     if (error) {
       res.status(400).json({ error })
       return
@@ -205,9 +314,13 @@ export async function startServer(options: { port: number; host: string; dataDir
         return
       }
       const fileName = path.basename(file.originalname).slice(0, 180) || 'file'
-      const noted = hub.noteUpload(file.filename, fileName, file.size, clientIdOf(req))
+      const noted = hub.noteUpload(file.filename, fileName, file.size, clientIdOf(req), unlockTokenOf(req))
       if ('error' in noted) {
         fs.rmSync(file.path, { force: true })
+        if (noted.error === 'Password required') {
+          res.status(401).json({ error: noted.error })
+          return
+        }
         res.status(400).json({ error: noted.error })
         return
       }
@@ -216,7 +329,11 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.delete('/api/media/:id', (req, res) => {
-    const error = hub.removeMedia(req.params.id, clientIdOf(req))
+    const error = hub.removeMedia(req.params.id, clientIdOf(req), unlockTokenOf(req))
+    if (error === 'Password required') {
+      res.status(401).json({ error })
+      return
+    }
     if (error) {
       res.status(400).json({ error })
       return
@@ -226,8 +343,12 @@ export async function startServer(options: { port: number; host: string; dataDir
 
   app.patch('/api/media/:id', (req, res) => {
     const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : ''
-    const renamed = hub.renameMedia(req.params.id, fileName, clientIdOf(req))
+    const renamed = hub.renameMedia(req.params.id, fileName, clientIdOf(req), unlockTokenOf(req))
     if ('error' in renamed) {
+      if (renamed.error === 'Password required') {
+        res.status(401).json({ error: renamed.error })
+        return
+      }
       res.status(400).json({ error: renamed.error })
       return
     }
@@ -235,7 +356,12 @@ export async function startServer(options: { port: number; host: string; dataDir
   })
 
   app.get('/media/:projectId/:file', (req, res, next) => {
-    const dir = hub.mediaDirOf(req.params.projectId)
+    const token = unlockTokenOf(req, req.params.projectId)
+    if (hub.isPasswordProtected(req.params.projectId) && !hub.mayAccess(req.params.projectId, token)) {
+      authDenied(res, req.params.projectId)
+      return
+    }
+    const dir = hub.mediaDirOf(req.params.projectId, token)
     const name = path.basename(req.params.file)
     if (!dir || name !== req.params.file || !MEDIA_EXT.has(path.extname(name).toLowerCase())) {
       next()
@@ -249,7 +375,17 @@ export async function startServer(options: { port: number; host: string; dataDir
   let mediaRoot = ''
   let mediaStatic: express.RequestHandler = (_req, _res, next) => next()
   app.use('/media', (req, res, next) => {
-    const root = hub.houseMediaDir()
+    const houseId = projects.activeId
+    const token = unlockTokenOf(req, houseId)
+    if (hub.isPasswordProtected(houseId) && !hub.mayAccess(houseId, token)) {
+      authDenied(res, houseId)
+      return
+    }
+    const root = hub.houseMediaDir(token)
+    if (!root) {
+      authDenied(res, houseId)
+      return
+    }
     if (root !== mediaRoot) {
       mediaRoot = root
       mediaStatic = express.static(root, { maxAge: 0, etag: true })

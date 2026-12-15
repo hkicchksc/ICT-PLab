@@ -47,6 +47,7 @@ import {
   standbyAfterDelete,
   ungroupCueIds,
 } from '../shared/cue-list'
+import { UnlockSessions, verifyPassword } from './auth'
 import { DmxBus, type DmxChange, type DmxEndpoint } from './dmx'
 import { showLog } from './log'
 import { MidiBus } from './midi'
@@ -146,11 +147,10 @@ export class Hub {
   private conns: Conn[] = []
   private readonly rooms = new Map<string, Room>()
   private room!: Room
+  private readonly unlocks = new UnlockSessions()
   private readonly osc = new OscSender()
   private readonly oscIn = new OscListener((address, args) => {
-    const room = this.rooms.get(this.store.activeId)
-    if (!room) return
-    this.enter(room, () => this.onOsc(address, args))
+    this.routeOsc(address, args)
   })
   private readonly oscGap = new Map<string, number>()
   private readonly oscHeld = new Map<string, boolean>()
@@ -426,11 +426,15 @@ export class Hub {
 
   private hello(conn: Conn, msg: Extract<ClientMessage, { type: 'hello' }>): void {
     if (conn.role !== 'pending') return
+    const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
+    if (!this.mayAccess(requested, msg.unlockToken)) {
+      this.send(conn, { type: 'authRequired', projectId: requested })
+      return
+    }
     if (msg.role === 'controller') {
       conn.role = 'controller'
       conn.name = msg.name || 'Operator'
       conn.clientId = msg.clientId ?? null
-      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
       conn.projectId = requested
       showLog.info(`controller joined: ${conn.name}`)
       if (requested !== this.room.id) {
@@ -440,7 +444,6 @@ export class Hub {
     } else if (msg.role === 'mapper') {
       conn.role = 'mapper'
       conn.clientId = msg.clientId ?? null
-      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
       conn.projectId = requested
       showLog.info('mapper joined')
       const join = () => {
@@ -452,7 +455,6 @@ export class Hub {
     } else {
       conn.role = 'output'
       conn.outputId = msg.outputId
-      const requested = msg.projectId && this.store.has(msg.projectId) ? msg.projectId : this.store.activeId
       conn.projectId = requested
       showLog.info(`output joined: ${msg.outputId}`)
       const join = () => {
@@ -868,48 +870,108 @@ export class Hub {
     this.commit()
   }
 
-  private onOsc(address: string, args: OscInArg[]): void {
+  /**
+   * Single UDP listener. Short /plab/... paths hit the house (active) project.
+   * /plab/project/<id|name>/... and /plab/<projectId>/... hit that project.
+   * Custom cue triggers fire when unique across projects; on a collision, only the house cue wins.
+   */
+  private routeOsc(address: string, args: OscInArg[]): void {
     const path = address.trim().replace(/\/+$/, '')
     if (!path.startsWith('/')) return
-    if (path === '/synclab/go' || path === '/go') {
-      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+
+    const projectPrefixed = /^\/plab\/project\/([^/]+)(?:\/(.*))?$/.exec(path)
+    if (projectPrefixed) {
+      const projectId = this.resolveOscProject(projectPrefixed[1])
+      if (!projectId) return
+      const command = plabCommandFromTail(projectPrefixed[2])
+      if (!command) return
+      this.enter(this.ensureRoom(projectId), () => this.onOscCommand(command, args, path))
+      return
+    }
+
+    const plabSeg = /^\/plab\/([^/]+)(?:\/(.*))?$/.exec(path)
+    if (plabSeg) {
+      const seg = plabSeg[1]
+      if (!PLAB_RESERVED.has(seg) && this.store.has(seg)) {
+        const command = plabCommandFromTail(plabSeg[2])
+        if (!command) return
+        this.enter(this.ensureRoom(seg), () => this.onOscCommand(command, args, path))
+        return
+      }
+    }
+
+    if (path === '/go' || path === '/panic' || path === '/plab' || path.startsWith('/plab/')) {
+      this.enter(this.ensureRoom(this.store.activeId), () => this.onOscCommand(path, args, path))
+      return
+    }
+
+    this.fireCustomOscTrigger(path, args)
+  }
+
+  private resolveOscProject(token: string): string | null {
+    if (this.store.has(token)) return token
+    const exact = this.store.list().filter((item) => item.name === token)
+    if (exact.length === 1) return exact[0].id
+    const lowered = token.toLowerCase()
+    const loose = this.store.list().filter((item) => item.name.toLowerCase() === lowered)
+    if (loose.length === 1) return loose[0].id
+    return null
+  }
+
+  private fireCustomOscTrigger(path: string, args: OscInArg[]): void {
+    if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+    const hits: { projectId: string; cue: Cue }[] = []
+    for (const project of this.store.list()) {
+      const show = this.store.peek(project.id)
+      if (!show) continue
+      for (const cue of show.cues) {
+        if (cue.oscTrigger === path) hits.push({ projectId: project.id, cue })
+      }
+    }
+    const hit =
+      hits.length === 1 ? hits[0] : hits.find((item) => item.projectId === this.store.activeId) ?? null
+    if (!hit) return
+    this.enter(this.ensureRoom(hit.projectId), () => {
+      showLog.info(`OSC ${path} "${hit.cue.name}"`)
+      this.oscCueId = hit.cue.id
+      if (hit.cue.oscTriggerStandby) this.fireCue(hit.cue.id)
+      else this.playCueOnly(hit.cue.id)
+    })
+  }
+
+  private onOscCommand(path: string, args: OscInArg[], logPath = path): void {
+    if (path === '/plab/go' || path === '/go') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, logPath, args)) return
       const cueId = this.data.standbyCueId
       if (!cueId) return
-      showLog.info(`OSC ${path} GO`)
+      showLog.info(`OSC ${logPath} GO`)
       this.oscCueId = cueId
       this.go(cueId)
       return
     }
-    if (path === '/synclab/panic' || path === '/panic') {
-      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-      showLog.info(`OSC ${path} PANIC`)
+    if (path === '/plab/panic' || path === '/panic') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, logPath, args)) return
+      showLog.info(`OSC ${logPath} PANIC`)
       this.panic()
       return
     }
     const fromPath = cueFromOscPath(this.data.cues, path)
     if (fromPath) {
-      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-      showLog.info(`OSC ${path} "${fromPath.name}"`)
+      if (!acceptOscPress(this.oscGap, this.oscHeld, logPath, args)) return
+      showLog.info(`OSC ${logPath} "${fromPath.name}"`)
       this.oscCueId = fromPath.id
       this.fireCue(fromPath.id)
       return
     }
-    if (path === '/synclab/cue') {
-      if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
+    if (path === '/plab/cue') {
+      if (!acceptOscPress(this.oscGap, this.oscHeld, logPath, args)) return
       const cue = cueFromOscArgs(this.data.cues, args)
       if (!cue) return
-      showLog.info(`OSC ${path} "${cue.name}"`)
+      showLog.info(`OSC ${logPath} "${cue.name}"`)
       this.oscCueId = cue.id
       this.fireCue(cue.id)
       return
     }
-    const custom = this.data.cues.find((cue) => cue.oscTrigger === path)
-    if (!custom) return
-    if (!acceptOscPress(this.oscGap, this.oscHeld, path, args)) return
-    showLog.info(`OSC ${path} "${custom.name}"`)
-    this.oscCueId = custom.id
-    if (custom.oscTriggerStandby) this.fireCue(custom.id)
-    else this.playCueOnly(custom.id)
   }
 
   /** Move standby onto this cue when needed, then fire it. */
@@ -1884,8 +1946,9 @@ export class Hub {
     return ready ? 'armed' : 'loading'
   }
 
-  openProject(id: string, clientId?: string | null): 'ok' | 'missing' | 'busy' {
+  openProject(id: string, clientId?: string | null, unlockToken?: string | null): 'ok' | 'missing' | 'busy' | 'auth' {
     if (!this.store.has(id)) return 'missing'
+    if (!this.mayAccess(id, unlockToken)) return 'auth'
     const controllers = this.conns.filter((conn) => conn.role === 'controller')
     const targets = this.controllersFor(clientId, controllers)
     if (controllers.length > 0 && targets.length === 0) return 'busy'
@@ -1907,9 +1970,10 @@ export class Hub {
     return info
   }
 
-  deleteProject(id: string, clientId?: string | null): string | null {
+  deleteProject(id: string, clientId?: string | null, unlockToken?: string | null): string | null {
     if (this.store.list().length <= 1) return 'Keep at least one project'
     if (!this.store.has(id)) return 'Project not found'
+    if (!this.mayAccess(id, unlockToken)) return 'Password required'
     const controllers = this.conns.filter((conn) => conn.role === 'controller')
     const targets = this.controllersFor(clientId, controllers)
     if (controllers.length > 1 && targets.length === 0) return 'Open the project from your own client'
@@ -1920,6 +1984,7 @@ export class Hub {
     if (room) this.enter(room, () => this.stopOutputs())
     const result = this.store.remove(id)
     if (!result.ok) return result.error
+    this.unlocks.revokeProject(id)
     this.disposeRoom(id)
     const next = this.store.activeId
     for (const conn of this.conns) {
@@ -1938,9 +2003,16 @@ export class Hub {
     return null
   }
 
-  noteUpload(storedName: string, fileName: string, bytes: number, clientId?: string | null): { asset: MediaAsset } | { error: string } {
+  noteUpload(
+    storedName: string,
+    fileName: string,
+    bytes: number,
+    clientId?: string | null,
+    unlockToken?: string | null,
+  ): { asset: MediaAsset } | { error: string } {
     const projectId = this.resolveProject(clientId)
     if (!projectId) return { error: 'Open your project on this client first' }
+    if (!this.mayAccess(projectId, unlockToken)) return { error: 'Password required' }
     return this.enter(this.ensureRoom(projectId), () => {
       if (this.data.locked) return { error: 'Show is locked' }
       const asset = this.store.addMedia(storedName, fileName, bytes)
@@ -1950,9 +2022,10 @@ export class Hub {
     })
   }
 
-  removeMedia(id: string, clientId?: string | null): string | null {
+  removeMedia(id: string, clientId?: string | null, unlockToken?: string | null): string | null {
     const projectId = this.resolveProject(clientId)
     if (!projectId) return 'Open your project on this client first'
+    if (!this.mayAccess(projectId, unlockToken)) return 'Password required'
     return this.enter(this.ensureRoom(projectId), () => {
       if (this.data.locked) return 'Show is locked'
       const error = this.store.removeMedia(id)
@@ -1962,9 +2035,15 @@ export class Hub {
     })
   }
 
-  renameMedia(id: string, fileName: string, clientId?: string | null): { asset: MediaAsset } | { error: string } {
+  renameMedia(
+    id: string,
+    fileName: string,
+    clientId?: string | null,
+    unlockToken?: string | null,
+  ): { asset: MediaAsset } | { error: string } {
     const projectId = this.resolveProject(clientId)
     if (!projectId) return { error: 'Open your project on this client first' }
+    if (!this.mayAccess(projectId, unlockToken)) return { error: 'Password required' }
     return this.enter(this.ensureRoom(projectId), () => {
       if (this.data.locked) return { error: 'Show is locked' }
       const result = this.store.renameMedia(id, fileName)
@@ -1989,22 +2068,118 @@ export class Hub {
     return info
   }
 
-  exportBundle(id: string): { downloadName: string; entries: { name: string; filePath?: string; data?: Buffer }[] } | null {
+  exportBundle(
+    id: string,
+    unlockToken?: string | null,
+  ): { downloadName: string; entries: { name: string; filePath?: string; data?: Buffer }[] } | null | 'auth' {
+    if (!this.store.has(id)) return null
+    if (!this.mayAccess(id, unlockToken)) return 'auth'
     return this.store.exportBundle(id)
   }
 
-  mediaDirFor(clientId?: string | null): string | null {
+  mediaDirFor(clientId?: string | null, unlockToken?: string | null): string | null {
     const projectId = this.resolveProject(clientId)
     if (!projectId) return null
+    if (!this.mayAccess(projectId, unlockToken)) return null
     return this.store.mediaDirOf(projectId)
   }
 
-  mediaDirOf(id: string): string | null {
+  mediaDirOf(id: string, unlockToken?: string | null): string | null {
+    if (!this.mayAccess(id, unlockToken)) return null
     return this.store.mediaDirOf(id)
   }
 
-  houseMediaDir(): string {
+  houseMediaDir(unlockToken?: string | null): string | null {
+    const id = this.store.activeId
+    if (!this.mayAccess(id, unlockToken)) return null
     return this.store.houseMediaDir()
+  }
+
+  isPasswordProtected(id: string): boolean {
+    return this.store.isPasswordProtected(id)
+  }
+
+  mayAccess(projectId: string, unlockToken?: string | null): boolean {
+    if (!this.store.has(projectId)) return false
+    if (!this.store.isPasswordProtected(projectId)) return true
+    return this.unlocks.valid(projectId, unlockToken)
+  }
+
+  async unlockProject(
+    id: string,
+    password: string,
+  ): Promise<{ token: string; expiresAt: number } | { error: string }> {
+    if (!this.store.has(id)) return { error: 'Project not found' }
+    const record = this.store.authRecord(id)
+    if (!record) return { error: 'This project has no password' }
+    if (!(await verifyPassword(password, record))) return { error: 'Wrong password' }
+    return this.unlocks.issue(id)
+  }
+
+  async setProjectPassword(
+    id: string,
+    password: string,
+    options: { clientId?: string | null; unlockToken?: string | null; currentPassword?: string | null },
+  ): Promise<{ token: string; expiresAt: number } | { error: string }> {
+    if (!this.store.has(id)) return { error: 'Project not found' }
+    const record = this.store.authRecord(id)
+    if (record) {
+      const okToken = this.unlocks.valid(id, options.unlockToken)
+      const okPassword =
+        typeof options.currentPassword === 'string' && options.currentPassword.length > 0
+          ? await verifyPassword(options.currentPassword, record)
+          : false
+      if (!okToken && !okPassword) return { error: 'Password required' }
+    } else if (!this.controllerOnProject(id, options.clientId)) {
+      return { error: 'Open the project from your own client' }
+    }
+    const ok = await this.store.setPassword(id, password)
+    if (!ok) return { error: 'Project not found' }
+    this.unlocks.revokeProject(id)
+    const session = this.unlocks.issue(id)
+    this.challengeProject(id)
+    this.broadcastAll()
+    showLog.info(`Password set on project "${this.store.list().find((item) => item.id === id)?.name ?? id}"`)
+    return session
+  }
+
+  async clearProjectPassword(
+    id: string,
+    options: { clientId?: string | null; unlockToken?: string | null; currentPassword?: string | null },
+  ): Promise<{ ok: true } | { error: string }> {
+    if (!this.store.has(id)) return { error: 'Project not found' }
+    const record = this.store.authRecord(id)
+    if (!record) return { ok: true }
+    const okToken = this.unlocks.valid(id, options.unlockToken)
+    const okPassword =
+      typeof options.currentPassword === 'string' && options.currentPassword.length > 0
+        ? await verifyPassword(options.currentPassword, record)
+        : false
+    if (!okToken && !okPassword) return { error: 'Password required' }
+    this.store.clearPassword(id)
+    this.unlocks.revokeProject(id)
+    this.broadcastAll()
+    showLog.info(`Password cleared on project "${this.store.list().find((item) => item.id === id)?.name ?? id}"`)
+    return { ok: true }
+  }
+
+  private controllerOnProject(projectId: string, clientId?: string | null): boolean {
+    if (!clientId) return false
+    return this.conns.some(
+      (conn) => conn.role === 'controller' && conn.clientId === clientId && conn.projectId === projectId,
+    )
+  }
+
+  /** After a password is set or changed, joined clients must unlock again. */
+  private challengeProject(projectId: string): void {
+    for (const conn of this.conns) {
+      if (conn.projectId !== projectId || conn.role === 'pending') continue
+      conn.role = 'pending'
+      conn.outputId = null
+      conn.armCueId = null
+      conn.armReady = false
+      this.send(conn, { type: 'authRequired', projectId })
+    }
   }
 
   private resolveProject(clientId?: string | null): string | null {
@@ -2330,14 +2505,22 @@ function scopeServerMessage(projectId: string, msg: ServerMessage): ServerMessag
   return copy
 }
 
-const CUE_PATH = /^\/synclab\/cue\/([^/]+)(?:\/go)?$/
-const SHORT_PATH = /^\/synclab\/([^/]+)\/go$/
+const CUE_PATH = /^\/plab\/cue\/([^/]+)(?:\/go)?$/
+const SHORT_PATH = /^\/plab\/([^/]+)\/go$/
+const PLAB_RESERVED = new Set(['go', 'panic', 'cue', 'project'])
+
+/** Turn a project-scoped tail (`go`, `cue/1/go`) into the house-form `/plab/...` command. */
+function plabCommandFromTail(tail: string | undefined): string | null {
+  const clean = (tail ?? '').replace(/^\/+|\/+$/g, '')
+  if (!clean) return null
+  return `/plab/${clean}`
+}
 
 function cueFromOscPath(cues: Cue[], path: string): Cue | null {
   const numbered = CUE_PATH.exec(path)
   if (numbered) return cueByOscToken(cues, numbered[1])
   const short = SHORT_PATH.exec(path)
-  if (!short || short[1] === 'cue') return null
+  if (!short || PLAB_RESERVED.has(short[1])) return null
   return cueByOscToken(cues, short[1])
 }
 

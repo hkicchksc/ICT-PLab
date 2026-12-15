@@ -2,6 +2,8 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { outputKindOf, type OutputDef, type OutputKind, type ServerMessage } from '@shared/protocol'
 import { LangSwitch, t, useI18n } from '../i18n'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
+import { UnlockGate } from '../UnlockGate'
+import { readUnlockToken, writeUnlockToken } from '../unlock'
 import { MapOutput } from './map-stage'
 import { OutputPlayer } from './player'
 
@@ -29,7 +31,9 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
   const rootRef = useRef<HTMLDivElement>(null)
   const playerRef = useRef<OutputPlayer | null>(null)
   const mapRef = useRef<MapOutput | null>(null)
+  const sockRef = useRef<ShowSocket | null>(null)
   const [unlocked, setUnlocked] = useState(false)
+  const [authProjectId, setAuthProjectId] = useState<string | null>(null)
   const [status, setStatus] = useState<SocketStatus>('connecting')
   const [known, setKnown] = useState(true)
   const [outputName, setOutputName] = useState(outputId)
@@ -49,6 +53,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
     const queued: ServerMessage[] = []
     let seq = 0
     let sock: ShowSocket | null = null
+    const targetProject = projectId && /^[A-Za-z0-9_-]{1,80}$/.test(projectId) ? projectId : undefined
 
     const ensurePlayer = () => {
       if (player) return player
@@ -146,7 +151,8 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
         type: 'hello',
         role: 'output',
         outputId,
-        projectId: projectId && /^[A-Za-z0-9_-]{1,80}$/.test(projectId) ? projectId : undefined,
+        projectId: targetProject,
+        unlockToken: targetProject ? readUnlockToken(targetProject) : undefined,
       }),
       onStatus: (next) => {
         setStatus(next)
@@ -157,7 +163,23 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
         }
       },
       onMessage: (msg) => {
+        if (msg.type === 'authRequired') {
+          const token = readUnlockToken(msg.projectId)
+          if (token) {
+            sock?.send({
+              type: 'hello',
+              role: 'output',
+              outputId,
+              projectId: msg.projectId,
+              unlockToken: token,
+            })
+            return
+          }
+          setAuthProjectId(msg.projectId)
+          return
+        }
         if (msg.type === 'state') {
+          setAuthProjectId(null)
           const output = msg.show.outputs.find((item) => item.id === outputId)
           setChoices(msg.show.outputs)
           if (!output) {
@@ -205,6 +227,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
         if (modeNow === 'map') handleMap(msg)
       },
     })
+    sockRef.current = sock
     const timer = window.setInterval(() => {
       sock?.send({ type: 'clock', seq: ++seq, clientSent: Date.now() })
       const active = player ?? mapStage
@@ -213,6 +236,7 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
     return () => {
       window.clearInterval(timer)
       sock?.close()
+      sockRef.current = null
       player?.destroy()
       mapStage?.destroy()
       playerRef.current = null
@@ -234,6 +258,31 @@ export function OutputApp({ outputId, projectId }: { outputId: string; projectId
 
   const line = readoutLine(readout)
   const linkText = status === 'closed' ? t('Reconnecting…') : t('Connecting…')
+
+  if (authProjectId) {
+    return (
+      <div className="output-app">
+        <UnlockGate
+          projectId={authProjectId}
+          onUnlocked={(token) => {
+            writeUnlockToken(authProjectId, token)
+            setAuthProjectId(null)
+            const target = projectId && /^[A-Za-z0-9_-]{1,80}$/.test(projectId) ? projectId : authProjectId
+            sockRef.current?.send({
+              type: 'hello',
+              role: 'output',
+              outputId,
+              projectId: target,
+              unlockToken: token,
+            })
+          }}
+        />
+        <div className="output-lang">
+          <LangSwitch />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="output-app">

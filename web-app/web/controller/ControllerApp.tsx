@@ -36,6 +36,8 @@ import {
 } from '@shared/protocol'
 import { LangSwitch, localizeWarning, t, useI18n } from '../i18n'
 import { openShowSocket, type ShowSocket, type SocketStatus } from '../socket'
+import { UnlockGate } from '../UnlockGate'
+import { clearUnlockToken, fetchProjectLock, readUnlockToken, writeUnlockToken } from '../unlock'
 import { clampPanelWidth, loadLayout, saveLayout, workspaceColumns, type PanelLayout } from './layout'
 import { SettingsDialog } from './SettingsDialog'
 import { formatBinding, loadShortcuts, matchShortcut, type ShortcutMap } from './shortcuts'
@@ -67,9 +69,12 @@ function savedProjectId(): string | undefined {
   return value && /^[A-Za-z0-9_-]{1,80}$/.test(value) ? value : undefined
 }
 
-function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+function apiFetch(input: string, init: RequestInit = {}, unlockProjectId?: string | null): Promise<Response> {
   const headers = new Headers(init.headers)
   headers.set('x-synclab-client', browserClientId())
+  const projectId = unlockProjectId ?? savedProjectId()
+  const token = projectId ? readUnlockToken(projectId) : undefined
+  if (token) headers.set('x-synclab-unlock', token)
   return fetch(input, { ...init, headers })
 }
 
@@ -380,6 +385,8 @@ export function ControllerApp() {
   const [layout, setLayout] = useState<PanelLayout>(() => loadLayout())
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [cueAck, setCueAck] = useState<{ cueId: string; tick: number; kind: 'play' | 'go' } | null>(null)
+  const [unlockProjectId, setUnlockProjectId] = useState<string | null>(null)
+  const [pendingOpenId, setPendingOpenId] = useState<string | null>(null)
   const layoutRef = useRef(layout)
   layoutRef.current = layout
   const showRef = useRef(show)
@@ -398,22 +405,56 @@ export function ControllerApp() {
     })
   }, [])
 
+  const sendHello = useCallback((projectId?: string, unlockToken?: string) => {
+    const target = projectId ?? savedProjectId()
+    sockRef.current?.send({
+      type: 'hello',
+      role: 'controller',
+      name: localStorage.getItem(OPERATOR_KEY) || 'Operator',
+      clientId: browserClientId(),
+      projectId: target,
+      unlockToken: unlockToken ?? (target ? readUnlockToken(target) : undefined),
+    })
+  }, [])
+
   useEffect(() => {
     const sock = openShowSocket({
-      hello: () => ({
-        type: 'hello',
-        role: 'controller',
-        name: localStorage.getItem(OPERATOR_KEY) || 'Operator',
-        clientId: browserClientId(),
-        projectId: savedProjectId(),
-      }),
+      hello: () => {
+        const projectId = savedProjectId()
+        return {
+          type: 'hello',
+          role: 'controller',
+          name: localStorage.getItem(OPERATOR_KEY) || 'Operator',
+          clientId: browserClientId(),
+          projectId,
+          unlockToken: projectId ? readUnlockToken(projectId) : undefined,
+        }
+      },
       onStatus: setStatus,
       onMessage: (msg) => {
+        if (msg.type === 'authRequired') {
+          const token = readUnlockToken(msg.projectId)
+          if (token) {
+            sock.send({
+              type: 'hello',
+              role: 'controller',
+              name: localStorage.getItem(OPERATOR_KEY) || 'Operator',
+              clientId: browserClientId(),
+              projectId: msg.projectId,
+              unlockToken: token,
+            })
+            return
+          }
+          setUnlockProjectId(msg.projectId)
+          return
+        }
         if (msg.type === 'rejected') {
           setError(msg.reason)
           return
         }
         if (msg.type !== 'state') return
+        setUnlockProjectId(null)
+        setPendingOpenId(null)
         if (selectNew.current) {
           const fresh = msg.show.cues.find((cue) => !knownCueIds.current.has(cue.id))
           if (fresh) {
@@ -922,8 +963,39 @@ export function ControllerApp() {
 
   async function openProject(id: string) {
     if (id === live?.activeProjectId) return
-    const response = await apiFetch(`/api/projects/${encodeURIComponent(id)}/open`, { method: 'POST' })
-    if (!response.ok) setError(await errorText(response, 'Could not open that project'))
+    const lock = await fetchProjectLock(id)
+    if ('error' in lock) {
+      setError(t(lock.error))
+      return
+    }
+    if (lock.protected && !readUnlockToken(id)) {
+      setPendingOpenId(id)
+      setUnlockProjectId(id)
+      return
+    }
+    const response = await apiFetch(`/api/projects/${encodeURIComponent(id)}/open`, { method: 'POST' }, id)
+    if (!response.ok) {
+      if (response.status === 401) {
+        setPendingOpenId(id)
+        setUnlockProjectId(id)
+        return
+      }
+      setError(await errorText(response, 'Could not open that project'))
+    }
+  }
+
+  async function onProjectUnlocked(token: string) {
+    const projectId = unlockProjectId
+    if (!projectId) return
+    writeUnlockToken(projectId, token)
+    setUnlockProjectId(null)
+    if (pendingOpenId === projectId) {
+      setPendingOpenId(null)
+      const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/open`, { method: 'POST' }, projectId)
+      if (!response.ok) setError(await errorText(response, 'Could not open that project'))
+      return
+    }
+    sendHello(projectId, token)
   }
 
   function exportProject() {
@@ -1076,7 +1148,7 @@ export function ControllerApp() {
                         void openProject(project.id)
                       }}
                     >
-                      {project.name}
+                      {project.passwordProtected ? `${project.name} · ${t('Has password')}` : project.name}
                     </button>
                   ))}
                 </div>
@@ -1137,7 +1209,7 @@ export function ControllerApp() {
           <span className={status === 'open' ? 'dot on' : 'dot off'} />
           <span className="conn-label">{status === 'open' ? t('Live') : status === 'closed' ? t('Reconnecting') : t('Connecting')}</span>
           {live && (
-            <span className="who" title={live.oscListen > 0 ? t('/synclab/go fires the standby cue. A cue number, id, or name on /synclab/cue fires that cue.') : t('The OSC listener is not bound.')}>
+            <span className="who" title={live.oscListen > 0 ? t('/plab/go fires the house standby cue. /plab/cue with a number, id, or name fires that cue. Use /plab/project/<id-or-name>/… for another project.') : t('The OSC listener is not bound.')}>
               {live.oscListen > 0 ? t('OSC {port}', { port: live.oscListen }) : t('OSC off')}
             </span>
           )}
@@ -1806,10 +1878,34 @@ export function ControllerApp() {
         <SettingsDialog
           shortcuts={shortcuts}
           layout={layout}
+          projectId={live?.activeProjectId}
+          passwordProtected={!!live?.projects.find((item) => item.id === live.activeProjectId)?.passwordProtected}
           onShortcuts={setShortcuts}
           onLayout={setLayout}
           onClose={() => setSettingsOpen(false)}
+          onPasswordChange={(protectedNext, token) => {
+            const id = live?.activeProjectId
+            if (!id) return
+            if (token) {
+              writeUnlockToken(id, token)
+              sendHello(id, token)
+            } else {
+              clearUnlockToken(id)
+            }
+            setLive((current) => {
+              if (!current) return current
+              return {
+                ...current,
+                projects: current.projects.map((item) =>
+                  item.id === id ? { ...item, passwordProtected: protectedNext || undefined } : item,
+                ),
+              }
+            })
+          }}
         />
+      )}
+      {unlockProjectId && (
+        <UnlockGate projectId={unlockProjectId} onUnlocked={(token) => void onProjectUnlocked(token)} />
       )}
     </div>
   )
@@ -2144,7 +2240,7 @@ function CueInspector({
           <SecondsField ms={cue.preWaitMs ?? 0} ariaLabel={t('Pre-wait')} onCommit={(preWaitMs) => onUpdate({ preWaitMs })} />
         </label>
         <label className="field">
-          <FieldLabel tip={t('A message to this address fires this cue, even when another cue is on standby. Standby stays where it is unless Change standby is checked. The show server is the listener. /synclab/go still fires standby.')}>
+          <FieldLabel tip={t('A message to this address fires this cue, even when another cue is on standby. Standby stays where it is unless Change standby is checked. The show server is the listener. /plab/go still fires house standby. If another project uses the same address, only the house cue fires.')}>
             {t('OSC trigger')}
           </FieldLabel>
           <AddressField
@@ -2156,7 +2252,7 @@ function CueInspector({
           />
           <span className="hint">
             {oscListen > 0 ? `UDP ${oscListen} · ` : ''}
-            /synclab/cue/{numbers.get(cue.id)}/go
+            /plab/cue/{numbers.get(cue.id)}/go
           </span>
         </label>
         <label className="check">

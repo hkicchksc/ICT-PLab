@@ -114,15 +114,31 @@ Drag the handles between the cue list, cue settings, and outputs columns to resi
 
 ## Projects
 
-**Projects** in the top bar lists every show on this server. Use a separate project for each client or venue. **New project** starts another cue list. Opening one stops the outputs, then they catch up to that project's saved look. The show name is the project name.
+**Projects** in the top bar lists every show on this server. Use a separate project for each client or venue. **New project** starts another cue list. The show name is the project name.
+
+Several projects can stay **live at once** in one server process: each has its own cue list, standby, looks, `map.json`, Screen Mapping outputs, GO/panic, and WebSocket room. Open a second controller (another browser or machine) and create or open another project there — the first controller and its outputs keep running. Output links for a non-house project include `?project=<id>` so `/out/<outputId>` does not land on the house show. The Screen Mapping editor uses `/map/index.html?project=<id>`.
+
+**Optional project password** — in **Settings → Project password**, set, change, or clear a password for the open project. The server stores a scrypt hash in `auth.json` (never the plaintext). Controllers, output screens, Screen Mapping, media URLs, and project HTTP APIs for that project require an unlock once per browser session (session token + cookie, about 16 hours). Unlocking project A does not unlock project B. Projects without a password stay open as before.
+
+**OSC and passwords** — OSC cue triggers stay trusted on the local network and are **not** password-gated. Lighting desks and show control keep working without typing a password on every packet. Browser and HTTP access to a protected project still need unlock.
+
+If you are the only controller and you open another project, the shared outputs follow you (previous show stops, then they catch up to the new project's look). That single-operator switch is how house/`projects.json` `activeId` moves.
 
 **Export** downloads a `.synclab.zip` of the open project: the cue list, `map.json` when the project has one, and every file in its library. **Import** adds that zip (or a `show.json` on its own) as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.
 
 Each project has a **Library** under the outputs. Add a file there, or upload it from a cue or the Screen Mapping editor sidebar — both UIs share the same list. Click a Library name to rename it; the file id and on-disk path stay put, so cues and map layers keep working. An image, video, or audio action — and a Screen Mapping action’s optional media — can pick that file again, so two cues share one copy. A file that is still on a cue, or still on stage, stays until you take it off.
 
-Uploads for the open project are stored in `web-app/data/projects/<id>/media/`, the cue list in `show.json`, and the projector layout in `map.json` beside it. A project with no `map.json` has an empty map. `web-app/data/projects.json` remembers which project is open. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
+Uploads for the open project are stored in `web-app/data/projects/<id>/media/`, the cue list in `show.json`, and the projector layout in `map.json` beside it. A project with no `map.json` has an empty map. `web-app/data/projects.json` remembers the house (active) project for short OSC paths and for clients that omit `?project=`. A show that still lives in `web-app/data/show.json` is moved into a project the first time the server starts.
 
-The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. `/synclab/go` fires the standby cue. `/synclab/panic` is panic. `/synclab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/synclab/cue/1/go`. A child cue is `1.1`. Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked.
+For fully separate machines (or when MIDI/DMX hardware, UDP ports, or operators must not share a process), run another instance with its own `PORT` and `DATA_DIR` instead of stacking shows in one process.
+
+The show server is also the OSC listener, on UDP **9040** unless `OSC_LISTEN` says otherwise. The controller shows that port. One listener serves every project.
+
+**House (active) project** — short paths: `/plab/go` fires the standby cue. `/plab/panic` is panic. `/plab/cue` with a cue number, cue id, or cue name fires that cue, and so does `/plab/cue/1/go`. A child cue is `1.1`. `/go` and `/panic` are accepted as aliases.
+
+**Any project** — prefix with the project id, or with `/plab/project/<id-or-name>/` when the name is a single OSC path segment (no spaces). Examples: `/plab/<projectId>/go`, `/plab/project/VenueA/panic`, `/plab/project/<projectId>/cue/1/go`. Id always works; name match is exact, or unique case-insensitive.
+
+Each cue can store its own address under **OSC trigger**. A press is no argument, `true`, or a number at `0.5` or more. `0` does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. **Change standby** on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. The box starts unchecked. Custom triggers are matched across all projects: if exactly one cue uses the address, that project fires; if several share it, only the house project's cue fires. Addresses under `/plab/...` are reserved for show commands.
 
 ## DMX
 

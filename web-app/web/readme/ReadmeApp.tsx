@@ -47,7 +47,8 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         heading: 'Layout and projects',
         paragraphs: [
           'Drag the handles between the cue list, cue settings, and outputs columns to resize them. Hide on a panel collapses it; restore from the top bar or Settings. Layout and shortcuts are stored in this browser.',
-          'Projects in the top bar lists every show on this server. Use a separate project for each client or venue. New project starts another cue list. Opening one stops the outputs, then they catch up to that project\'s saved look. The show name is the project name. Each client keeps its own open project.',
+          'Projects in the top bar lists every show on this server. Use a separate project for each client or venue. New project starts another cue list. Several projects can stay live at once: open a second controller and create or open another project — the first show keeps running. Output links for a non-house project include ?project=<id>; Screen Mapping uses /map/index.html?project=<id>. If you are the only controller and open another project, shared outputs follow you. For fully separate machines, use another PORT and DATA_DIR. The show name is the project name.',
+          'Optional project password: in Settings → Project password, set, change, or clear a password for the open project. The server stores a scrypt hash (never the plaintext). Controllers, outputs, Screen Mapping, media, and project APIs need unlock once per browser session. Unlocking one project does not unlock another. Projects without a password stay open.',
           'Export downloads a .synclab.zip of the open project: the cue list, map.json when present, and every file in its library. Import adds that zip, or a show.json on its own, as a new project and opens it. Deleting a project removes its cues and its files. The last project stays.',
           'Each project has a Library under the outputs. Add a file there, or upload it from a cue or the Screen Mapping editor sidebar — both share the same list. Click a Library name to rename it. An image, video, or audio action — and a Screen Mapping action\'s optional media — can pick that file again.',
         ],
@@ -55,8 +56,10 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
       {
         heading: 'OSC',
         paragraphs: [
-          'The show server listens for OSC on UDP 9040 unless OSC_LISTEN says otherwise. The controller shows that port. /synclab/go fires the standby cue. /synclab/panic is panic. /synclab/cue with a cue number, cue id, or cue name fires that cue, and so does /synclab/cue/1/go. A child cue is 1.1.',
-          'Each cue can store its own address under OSC trigger. A press is no argument, true, or a number at 0.5 or more. 0 does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. Change standby on the cue makes the address select that cue and fire it, so standby moves on the same way GO does.',
+          'The show server listens for OSC on UDP 9040 unless OSC_LISTEN says otherwise. The controller shows that port. One listener serves every project. Short paths hit the house (active) project: /plab/go fires the standby cue, /plab/panic is panic, /plab/cue with a cue number, cue id, or cue name fires that cue, and so does /plab/cue/1/go. A child cue is 1.1.',
+          'Target another project with /plab/<projectId>/go or /plab/project/<id-or-name>/panic (name must be one OSC path segment). Id always works; name match is exact or unique case-insensitive.',
+          'Each cue can store its own address under OSC trigger. A press is no argument, true, or a number at 0.5 or more. 0 does nothing, and holding the button does not repeat. That address fires the cue and leaves standby where it is. Change standby on the cue makes the address select that cue and fire it, so standby moves on the same way GO does. Custom triggers are unique across projects when only one cue uses the address; if several share it, only the house project fires. Addresses under /plab/ are reserved.',
+          'OSC is not password-gated: lighting desks and local-network show control keep working without an unlock. Browser and HTTP access to a password-protected project still require unlock.',
         ],
       },
       {
@@ -112,7 +115,8 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
         heading: '版面與專案',
         paragraphs: [
           '拖曳提示清單、提示設定和輸出欄之間的把手可調整寬度。面板上的「隱藏」會把它收起來；從上方列或「設定」可以叫回來。版面和快捷鍵存在這個瀏覽器裡。',
-          '上方列的「專案」列出這台伺服器上的每個節目。每個客戶或場地用各自的專案。「新增專案」會開始另一份提示清單。開啟一個專案時，輸出會先停，再追上那個專案存好的畫面。節目名稱就是專案名稱。每個客戶端維持自己開啟的專案。',
+          '上方列的「專案」列出這台伺服器上的每個節目。每個客戶或場地用各自的專案。「新增專案」會開始另一份提示清單。多個專案可以同時在線：再開一個控制台並建立或開啟另一個專案，第一場會繼續跑。非主場專案的輸出連結帶 ?project=<id>；螢幕映射用 /map/index.html?project=<id>。若只有一個控制台再開另一個專案，共用輸出會跟著切。要完全分開的機器可用另一個 PORT 與 DATA_DIR。節目名稱就是專案名稱。',
+          '選用專案密碼：在「設定 → 專案密碼」可設定、變更或清除目前專案的密碼。伺服器只存 scrypt 雜湊（不會存明文）。控制台、輸出、螢幕映射、媒體與專案 API 在每個瀏覽器工作階段只需解鎖一次。解鎖 A 不會解鎖 B。沒有密碼的專案維持開放。',
           '匯出會下載目前專案的 .synclab.zip：提示清單、若有則含 map.json，以及媒體庫裡的每個檔案。匯入會把那個 zip，或單獨一份 show.json，加成新專案並開啟它。刪除專案會移除它的提示和檔案。最後一個專案會留著。',
           '每個專案在輸出下方有媒體庫。在那裡加檔案，或從提示或螢幕映射編輯器側欄上傳——兩邊共用同一份清單。點媒體庫名稱可以重新命名。圖片、影片或音訊動作，以及螢幕映射動作的選用媒體，之後可以再選同一個檔案。',
         ],
@@ -120,8 +124,10 @@ const copy: Record<Locale, { title: string; lede: string; sections: Section[] }>
       {
         heading: 'OSC',
         paragraphs: [
-          '節目伺服器在 UDP 9040 接聽 OSC，除非 OSC_LISTEN 另有指定。控制台會顯示那個埠。/synclab/go 發射待命提示。/synclab/panic 是全黑。/synclab/cue 加上提示編號、提示 id 或提示名稱會發射那個提示，/synclab/cue/1/go 也一樣。子提示是 1.1。',
-          '每個提示可以在「OSC 觸發」存自己的位址。按下是沒有參數、true，或大於等於 0.5 的數字。0 不會動作，按住按鈕也不會重複。那個位址會發射提示，並把待命留在原位。提示上的「改為待命」會讓這個位址選中並發射該提示，待命就會像 GO 一樣往下移。',
+          '節目伺服器在 UDP 9040 接聽 OSC，除非 OSC_LISTEN 另有指定。控制台會顯示那個埠。一個接聽服務所有專案。短路徑打到主場（作用中）專案：/plab/go 發射待命提示，/plab/panic 是全黑，/plab/cue 加上提示編號、提示 id 或提示名稱會發射那個提示，/plab/cue/1/go 也一樣。子提示是 1.1。',
+          '要打其他專案可用 /plab/<projectId>/go，或 /plab/project/<id-or-name>/panic（名稱必須是單一 OSC 路徑段）。id 一定可用；名稱是精確相符，或唯一的不分大小寫相符。',
+          '每個提示可以在「OSC 觸發」存自己的位址。按下是沒有參數、true，或大於等於 0.5 的數字。0 不會動作，按住按鈕也不會重複。那個位址會發射提示，並把待命留在原位。提示上的「改為待命」會讓這個位址選中並發射該提示，待命就會像 GO 一樣往下移。自訂觸發在所有專案中唯一時會打到那個專案；若多個專案共用同一位址，只有主場專案會發射。/plab/ 底下的位址保留給節目指令。',
+          'OSC 不受密碼限制：燈光台與區域網路的節目控制不需每次解鎖。有密碼保護的專案，瀏覽器與 HTTP 存取仍需解鎖。',
         ],
       },
       {

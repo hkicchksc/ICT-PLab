@@ -202,6 +202,59 @@ a.text-btn:hover { color: var(--text); background: var(--panel-2); }
   color: var(--muted);
 }
 .settings-checks { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.settings-field input {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+}
+.unlock-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(6, 8, 12, 0.88);
+}
+.unlock-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.45);
+}
+.unlock-card h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+.unlock-card p { margin: 0; color: var(--muted); }
+.unlock-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.unlock-field input {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+}
 .shortcut-list {
   list-style: none;
   margin: 0;

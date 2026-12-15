@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { t, useI18n } from '../i18n'
+import { readUnlockToken, writeUnlockToken } from '../unlock'
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_LABELS,
@@ -14,23 +15,44 @@ import { DEFAULT_LAYOUT, type PanelLayout, saveLayout } from './layout'
 
 const ACTIONS = Object.keys(SHORTCUT_LABELS) as ShortcutAction[]
 
+function clientHeaders(projectId: string): HeadersInit {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-synclab-client': sessionStorage.getItem('synclab.client') || '',
+  }
+  const token = readUnlockToken(projectId)
+  if (token) headers['x-synclab-unlock'] = token
+  return headers
+}
+
 export function SettingsDialog({
   shortcuts,
   layout,
+  projectId,
+  passwordProtected,
   onShortcuts,
   onLayout,
   onClose,
+  onPasswordChange,
 }: {
   shortcuts: ShortcutMap
   layout: PanelLayout
+  projectId?: string
+  passwordProtected?: boolean
   onShortcuts: (next: ShortcutMap) => void
   onLayout: (next: PanelLayout) => void
   onClose: () => void
+  onPasswordChange?: (protectedNext: boolean, token?: string) => void
 }) {
   useI18n()
   const [draft, setDraft] = useState(shortcuts)
   const [listening, setListening] = useState<ShortcutAction | null>(null)
   const [hint, setHint] = useState<string | null>(null)
+  const [password, setPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [passwordBusy, setPasswordBusy] = useState(false)
+  const [passwordMessage, setPasswordMessage] = useState<string | null>(null)
 
   useEffect(() => {
     if (!listening) return
@@ -79,6 +101,54 @@ export function SettingsDialog({
     const next = { ...DEFAULT_LAYOUT }
     onLayout(next)
     saveLayout(next)
+  }
+
+  async function savePassword() {
+    if (!projectId || !password || password !== confirm || passwordBusy) return
+    setPasswordBusy(true)
+    setPasswordMessage(null)
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/password`, {
+      method: 'PUT',
+      headers: clientHeaders(projectId),
+      body: JSON.stringify({
+        password,
+        currentPassword: passwordProtected ? currentPassword || undefined : undefined,
+      }),
+    })
+    const payload = (await response.json().catch(() => ({}))) as { error?: string; token?: string }
+    setPasswordBusy(false)
+    if (!response.ok || !payload.token) {
+      setPasswordMessage(t(payload.error || 'Could not set password'))
+      return
+    }
+    writeUnlockToken(projectId, payload.token)
+    setPassword('')
+    setConfirm('')
+    setCurrentPassword('')
+    setPasswordMessage(t('Password saved'))
+    onPasswordChange?.(true, payload.token)
+  }
+
+  async function clearPassword() {
+    if (!projectId || passwordBusy) return
+    setPasswordBusy(true)
+    setPasswordMessage(null)
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/password`, {
+      method: 'DELETE',
+      headers: clientHeaders(projectId),
+      body: JSON.stringify({ currentPassword: currentPassword || undefined }),
+    })
+    const payload = (await response.json().catch(() => ({}))) as { error?: string }
+    setPasswordBusy(false)
+    if (!response.ok) {
+      setPasswordMessage(t(payload.error || 'Could not clear password'))
+      return
+    }
+    setPassword('')
+    setConfirm('')
+    setCurrentPassword('')
+    setPasswordMessage(t('Password cleared'))
+    onPasswordChange?.(false)
   }
 
   return (
@@ -143,6 +213,65 @@ export function SettingsDialog({
               {t('Reset shortcuts')}
             </button>
           </section>
+          {projectId && (
+            <section className="settings-section">
+              <h3>{t('Project password')}</h3>
+              <p className="hint">
+                {t(
+                  'Optional. Controllers, output screens, Screen Mapping, and project APIs need this password once per browser session. OSC on the local network is not gated by the password.',
+                )}
+              </p>
+              <p className="hint">{passwordProtected ? t('This project currently requires a password.') : t('This project is open — no password.')}</p>
+              {passwordProtected && (
+                <label className="settings-field">
+                  <span>{t('Current password')}</span>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(event) => setCurrentPassword(event.target.value)}
+                    disabled={passwordBusy}
+                  />
+                </label>
+              )}
+              <label className="settings-field">
+                <span>{passwordProtected ? t('New password') : t('Password')}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  disabled={passwordBusy}
+                />
+              </label>
+              <label className="settings-field">
+                <span>{t('Confirm password')}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirm}
+                  onChange={(event) => setConfirm(event.target.value)}
+                  disabled={passwordBusy}
+                />
+              </label>
+              {password && confirm && password !== confirm && <p className="warn-line">{t('Passwords do not match')}</p>}
+              {passwordMessage && <p className="hint">{passwordMessage}</p>}
+              <div className="settings-checks">
+                <button
+                  type="button"
+                  disabled={passwordBusy || !password || password !== confirm}
+                  onClick={() => void savePassword()}
+                >
+                  {passwordProtected ? t('Change password') : t('Set password')}
+                </button>
+                {passwordProtected && (
+                  <button type="button" className="danger" disabled={passwordBusy} onClick={() => void clearPassword()}>
+                    {t('Clear password')}
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
           <section className="settings-section">
             <h3>{t('Projects & clients')}</h3>
             <p className="hint">{t('Use Projects in the top bar to work in another show. That switch stays on this client. Other clients keep the project they already have open.')}</p>

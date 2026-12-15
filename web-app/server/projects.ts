@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { clipText, type MapFile, type MediaAsset, type ProjectInfo } from '../shared/protocol'
+import { hashPassword, parseAuthRecord, type AuthRecord } from './auth'
 import { emptyMap, sanitizeMap } from './map'
 import { mediaIdFor, mediaKindOf } from './media-files'
 import { defaultShow, sanitizeShow, ShowStore, type Persisted } from './store'
@@ -105,6 +106,7 @@ export class ProjectLibrary {
   private catalog: Catalog = { activeId: '', projects: [] }
   private readonly loaded = new Map<string, ShowStore>()
   private readonly maps = new Map<string, MapFile>()
+  private readonly auth = new Map<string, AuthRecord | null>()
   /** Project whose files `data`, `save`, and `mediaDir` currently use. */
   private focusId = ''
 
@@ -138,8 +140,44 @@ export class ProjectLibrary {
     return this.loaded.get(id)?.data ?? null
   }
 
+  /** Load the show if needed and return it without changing the house project. */
+  peek(id: string): Persisted | null {
+    if (!this.has(id)) return null
+    return this.ensure(id).data
+  }
+
   list(): ProjectInfo[] {
-    return this.catalog.projects.map((item) => ({ id: item.id, name: item.name }))
+    return this.catalog.projects.map((item) => {
+      const info: ProjectInfo = { id: item.id, name: item.name }
+      if (this.isPasswordProtected(item.id)) info.passwordProtected = true
+      return info
+    })
+  }
+
+  isPasswordProtected(id: string): boolean {
+    return this.readAuth(id) !== null
+  }
+
+  authRecord(id: string): AuthRecord | null {
+    return this.readAuth(id)
+  }
+
+  async setPassword(id: string, password: string): Promise<boolean> {
+    if (!this.has(id)) return false
+    const record = await hashPassword(password)
+    const file = this.authPath(id)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify(record, null, 2))
+    this.auth.set(id, record)
+    return true
+  }
+
+  clearPassword(id: string): boolean {
+    if (!this.has(id)) return false
+    const file = this.authPath(id)
+    if (fs.existsSync(file)) fs.rmSync(file, { force: true })
+    this.auth.set(id, null)
+    return true
   }
 
   mediaDir(): string {
@@ -220,6 +258,7 @@ export class ProjectLibrary {
     this.catalog.projects.splice(index, 1)
     this.loaded.delete(id)
     this.maps.delete(id)
+    this.auth.delete(id)
     if (this.focusId === id) this.focusId = ''
     if (!wasActive) {
       this.writeCatalog()
@@ -498,6 +537,28 @@ export class ProjectLibrary {
 
   private mapPath(id: string): string {
     return path.join(this.projectDir(id), 'map.json')
+  }
+
+  private authPath(id: string): string {
+    return path.join(this.projectDir(id), 'auth.json')
+  }
+
+  private readAuth(id: string): AuthRecord | null {
+    if (!this.has(id)) return null
+    if (this.auth.has(id)) return this.auth.get(id) ?? null
+    const file = this.authPath(id)
+    if (!fs.existsSync(file)) {
+      this.auth.set(id, null)
+      return null
+    }
+    try {
+      const parsed = parseAuthRecord(JSON.parse(fs.readFileSync(file, 'utf8')) as unknown)
+      this.auth.set(id, parsed)
+      return parsed
+    } catch {
+      this.auth.set(id, null)
+      return null
+    }
   }
 
   private projectDir(id: string): string {

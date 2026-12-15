@@ -165,6 +165,8 @@ export interface MediaAsset {
 export interface ProjectInfo {
   id: string
   name: string
+  /** True when this project requires an unlock before join or project APIs. */
+  passwordProtected?: boolean
 }
 
 export interface ShowFile {
@@ -325,9 +327,9 @@ export interface ActionPatch {
 }
 
 export type ClientMessage =
-  | { type: 'hello'; role: 'controller'; name: string; clientId?: string; projectId?: string }
-  | { type: 'hello'; role: 'output'; outputId: string; projectId?: string }
-  | { type: 'hello'; role: 'mapper'; projectId?: string; clientId?: string }
+  | { type: 'hello'; role: 'controller'; name: string; clientId?: string; projectId?: string; unlockToken?: string }
+  | { type: 'hello'; role: 'output'; outputId: string; projectId?: string; unlockToken?: string }
+  | { type: 'hello'; role: 'mapper'; projectId?: string; clientId?: string; unlockToken?: string }
   | { type: 'saveMap'; map: unknown; preview: boolean }
   | { type: 'rename'; name: string }
   | { type: 'renameShow'; name: string }
@@ -396,6 +398,7 @@ export type ServerMessage =
   | { type: 'panic' }
   | { type: 'fadeOut'; doneAt: number }
   | { type: 'rejected'; reason: string }
+  | { type: 'authRequired'; projectId: string }
 
 const KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'osc', 'midi', 'dmx', 'fade', 'title', 'playCue', 'stopCue', 'map']
 const SCREEN_KINDS: readonly MediaKind[] = ['image', 'video', 'audio', 'webpage', 'blackout', 'fade', 'title']
@@ -463,13 +466,12 @@ export function isOscAddress(value: string): boolean {
   return value.length >= 1 && value.length <= 200 && /^\/[^\s#*,?\[\]{}]*$/.test(value)
 }
 
-/** A cue's own trigger. Show commands such as /synclab/go stay reserved. */
+/** A cue's own trigger. Show commands under /plab stay reserved. */
 export function isCueTriggerAddress(value: string): boolean {
   const path = value.trim().replace(/\/+$/, '')
   if (path.length < 2 || !isOscAddress(path)) return false
-  if (path === '/go' || path === '/panic' || path === '/synclab' || path === '/synclab/go' || path === '/synclab/panic' || path === '/synclab/cue') return false
-  if (/^\/synclab\/cue\/[^/]+(?:\/go)?$/.test(path)) return false
-  if (/^\/synclab\/[^/]+\/go$/.test(path)) return false
+  if (path === '/go' || path === '/panic') return false
+  if (path === '/plab' || path.startsWith('/plab/')) return false
   return true
 }
 
@@ -690,6 +692,13 @@ function readId(value: unknown): string | null {
   return id
 }
 
+function readUnlockToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const token = value.trim()
+  if (!token || token.length > 200 || !/^[A-Za-z0-9_-]+$/.test(token)) return undefined
+  return token
+}
+
 function readIdList(value: unknown, max = 100): string[] | null {
   if (!Array.isArray(value) || value.length < 1 || value.length > max) return null
   const ids: string[] = []
@@ -825,12 +834,13 @@ export function parseClientMessage(value: unknown): ClientMessage | null {
     case 'hello': {
       const clientId = readId(value.clientId) ?? undefined
       const projectId = readId(value.projectId) ?? undefined
+      const unlockToken = readUnlockToken(value.unlockToken)
       if (value.role === 'controller' && typeof value.name === 'string') {
-        return { type: 'hello', role: 'controller', name: clipText(value.name, 80), clientId, projectId }
+        return { type: 'hello', role: 'controller', name: clipText(value.name, 80), clientId, projectId, unlockToken }
       }
       const outputId = readId(value.outputId)
-      if (value.role === 'output' && outputId) return { type: 'hello', role: 'output', outputId, projectId }
-      if (value.role === 'mapper') return { type: 'hello', role: 'mapper', projectId, clientId }
+      if (value.role === 'output' && outputId) return { type: 'hello', role: 'output', outputId, projectId, unlockToken }
+      if (value.role === 'mapper') return { type: 'hello', role: 'mapper', projectId, clientId, unlockToken }
       return null
     }
     case 'saveMap': {
@@ -1157,6 +1167,11 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
     case 'rejected':
       if (typeof value.reason !== 'string') return null
       return { type: 'rejected', reason: value.reason }
+    case 'authRequired': {
+      const projectId = readId(value.projectId)
+      if (!projectId) return null
+      return { type: 'authRequired', projectId }
+    }
     default:
       return null
   }

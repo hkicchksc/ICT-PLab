@@ -109,6 +109,8 @@
         el.dataset.kind = '';
     }
 
+    let unlockForProject = projectId || '';
+
     function clientId() {
         try {
             const id = sessionStorage.getItem('synclab.client');
@@ -117,11 +119,106 @@
         return '';
     }
 
+    function unlockKey(id) {
+        return 'synclab.unlock.' + id;
+    }
+
+    function readUnlockToken(id) {
+        if (!id) return '';
+        try {
+            const token = sessionStorage.getItem(unlockKey(id));
+            if (token && /^[A-Za-z0-9_-]{1,200}$/.test(token)) return token;
+        } catch (err) { /* sessionStorage can throw */ }
+        return '';
+    }
+
+    function writeUnlockToken(id, token) {
+        if (!id || !token) return;
+        try { sessionStorage.setItem(unlockKey(id), token); } catch (err) { /* ignore */ }
+    }
+
     function clientHeaders() {
         const headers = {};
         const id = clientId();
         if (id) headers['x-synclab-client'] = id;
+        const unlockId = unlockForProject || projectId;
+        const token = readUnlockToken(unlockId);
+        if (token) headers['x-synclab-unlock'] = token;
         return headers;
+    }
+
+    function ensureUnlockOverlay() {
+        let el = document.getElementById('plab-unlock-overlay');
+        if (el) return el;
+        el = document.createElement('div');
+        el.id = 'plab-unlock-overlay';
+        el.style.cssText = 'display:none;position:fixed;inset:0;z-index:9999;background:rgba(10,12,16,0.92);align-items:center;justify-content:center;';
+        el.innerHTML = [
+            '<form id="plab-unlock-form" style="background:#1b2130;border:1px solid #333;border-radius:10px;padding:20px;min-width:280px;max-width:90vw;color:#eee;font:14px/1.4 system-ui,sans-serif;">',
+            '<h2 style="margin:0 0 8px;font-size:18px;">Password required</h2>',
+            '<p style="margin:0 0 12px;color:#9aa3b5;">This project is password-protected. Enter the password to continue.</p>',
+            '<label style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">Project password',
+            '<input id="plab-unlock-input" type="password" autocomplete="current-password" style="padding:8px;border-radius:6px;border:1px solid #444;background:#0f141f;color:#fff;"></label>',
+            '<p id="plab-unlock-error" style="display:none;color:#ff8a80;margin:0 0 10px;"></p>',
+            '<button type="submit" style="padding:8px 12px;border-radius:6px;border:0;background:#00bcd4;color:#000;font-weight:600;cursor:pointer;">Unlock</button>',
+            '</form>'
+        ].join('');
+        document.body.appendChild(el);
+        el.querySelector('#plab-unlock-form').addEventListener('submit', function (event) {
+            event.preventDefault();
+            const input = document.getElementById('plab-unlock-input');
+            const err = document.getElementById('plab-unlock-error');
+            const password = (input && input.value) || '';
+            if (!password || !unlockForProject) return;
+            err.style.display = 'none';
+            fetch('/api/projects/' + encodeURIComponent(unlockForProject) + '/unlock', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: password })
+            }).then(function (response) {
+                return response.json().then(function (payload) {
+                    return { ok: response.ok, payload: payload || {} };
+                });
+            }).then(function (result) {
+                if (!result.ok || !result.payload.token) {
+                    err.textContent = result.payload.error || 'Wrong password';
+                    err.style.display = 'block';
+                    return;
+                }
+                writeUnlockToken(unlockForProject, result.payload.token);
+                hideUnlockOverlay();
+                if (input) input.value = '';
+                sendHello(result.payload.token);
+            }).catch(function () {
+                err.textContent = 'Wrong password';
+                err.style.display = 'block';
+            });
+        });
+        return el;
+    }
+
+    function showUnlockOverlay(id) {
+        unlockForProject = id;
+        const el = ensureUnlockOverlay();
+        el.style.display = 'flex';
+        const input = document.getElementById('plab-unlock-input');
+        if (input) setTimeout(function () { input.focus(); }, 50);
+    }
+
+    function hideUnlockOverlay() {
+        const el = document.getElementById('plab-unlock-overlay');
+        if (el) el.style.display = 'none';
+    }
+
+    function sendHello(unlockToken) {
+        const hello = { type: 'hello', role: 'mapper' };
+        if (projectId) hello.projectId = projectId;
+        else if (unlockForProject) hello.projectId = unlockForProject;
+        const id = clientId();
+        if (id) hello.clientId = id;
+        const token = unlockToken || readUnlockToken(hello.projectId || projectId || unlockForProject);
+        if (token) hello.unlockToken = token;
+        return send(hello);
     }
 
     function mediaBase(url) {
@@ -522,11 +619,7 @@
                 return;
             }
             retry = 0;
-            const hello = { type: 'hello', role: 'mapper' };
-            if (projectId) hello.projectId = projectId;
-            const id = clientId();
-            if (id) hello.clientId = id;
-            next.send(JSON.stringify(hello));
+            sendHello();
             clearStatus('offline');
             if (needsSave) scheduleSave();
         };
@@ -534,13 +627,28 @@
             let msg;
             try { msg = JSON.parse(String(event.data)); } catch (err) { return; }
             if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'authRequired') {
+                if (typeof msg.projectId === 'string' && msg.projectId) {
+                    const existing = readUnlockToken(msg.projectId);
+                    if (existing) {
+                        unlockForProject = msg.projectId;
+                        sendHello(existing);
+                        return;
+                    }
+                    showUnlockOverlay(msg.projectId);
+                } else showStatus('Password required', 'rejected');
+                return;
+            }
             if (msg.type === 'rejected') {
                 const reason = typeof msg.reason === 'string' && msg.reason ? msg.reason : 'Rejected';
                 showStatus(reason, 'rejected');
                 return;
             }
             if (msg.type === 'mapUpdated') return;
-            if (msg.type === 'map') handleMap(msg);
+            if (msg.type === 'map') {
+                hideUnlockOverlay();
+                handleMap(msg);
+            }
         };
         next.onclose = function () {
             if (stopped) return;

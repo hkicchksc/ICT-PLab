@@ -727,6 +727,128 @@ async function checkMap(): Promise<void> {
   }
 }
 
+async function checkPasswordProtection(): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'synclab-password-'))
+  let server: RunningServer | null = null
+  const peers: Peer[] = []
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir, oscListen: 0 })
+    const ctl = new Peer(server.port)
+    peers.push(ctl)
+    await ctl.open()
+    ctl.send({ type: 'hello', role: 'controller', name: 'Ada', clientId: 'pw-client' })
+    await ctl.until('joined', () => !!ctl.latestState()?.live.activeProjectId)
+    const projectId = ctl.latestState()?.live.activeProjectId
+    assert.ok(projectId)
+
+    const setRes = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/password`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'x-synclab-client': 'pw-client' },
+      body: JSON.stringify({ password: 'show-secret' }),
+    })
+    const setBody = (await setRes.json()) as { token?: string; error?: string }
+    assert.equal(setRes.status, 200, setBody.error || 'set password')
+    assert.ok(setBody.token)
+    const tokenA = setBody.token
+
+    const deniedOpen = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/open`, {
+      method: 'POST',
+      headers: { 'x-synclab-client': 'pw-client' },
+    })
+    assert.equal(deniedOpen.status, 401)
+
+    const wrong = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'nope' }),
+    })
+    assert.equal(wrong.status, 401)
+
+    const unlocked = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'show-secret' }),
+    })
+    const unlockBody = (await unlocked.json()) as { token?: string }
+    assert.equal(unlocked.status, 200)
+    assert.ok(unlockBody.token)
+    const tokenB = unlockBody.token
+
+    const deniedExport = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/export`)
+    assert.equal(deniedExport.status, 401)
+
+    const okExport = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/export`, {
+      headers: { 'x-synclab-unlock': tokenB },
+    })
+    assert.equal(okExport.status, 200)
+
+    const stranger = new Peer(server.port)
+    peers.push(stranger)
+    await stranger.open()
+    stranger.send({ type: 'hello', role: 'controller', name: 'Eve', clientId: 'eve-client', projectId })
+    await stranger.until('auth gate', () => stranger.messages.some((msg) => msg.type === 'authRequired' && msg.projectId === projectId))
+    assert.equal(stranger.latestState(), undefined)
+
+    stranger.send({
+      type: 'hello',
+      role: 'controller',
+      name: 'Eve',
+      clientId: 'eve-client',
+      projectId,
+      unlockToken: tokenB,
+    })
+    await stranger.until('unlocked join', () => stranger.latestState()?.live.activeProjectId === projectId)
+
+    const other = await fetch(`http://127.0.0.1:${server.port}/api/projects`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-synclab-client': 'eve-client',
+        'x-synclab-unlock': tokenB,
+      },
+      body: JSON.stringify({ name: 'Open Side' }),
+    })
+    assert.equal(other.status, 200)
+    await stranger.until('side project', () => stranger.latestState()?.show.name === 'Open Side')
+    const sideId = stranger.latestState()?.live.activeProjectId
+    assert.ok(sideId && sideId !== projectId)
+
+    const setSide = await fetch(`http://127.0.0.1:${server.port}/api/projects/${sideId}/password`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'x-synclab-client': 'eve-client' },
+      body: JSON.stringify({ password: 'side-secret' }),
+    })
+    assert.equal(setSide.status, 200)
+    const sideDenied = await fetch(`http://127.0.0.1:${server.port}/api/projects/${sideId}/export`, {
+      headers: { 'x-synclab-unlock': tokenB },
+    })
+    assert.equal(sideDenied.status, 401, 'unlock token for project A must not unlock project B')
+
+    const clear = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/password`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-synclab-client': 'pw-client',
+        'x-synclab-unlock': tokenB,
+      },
+      body: '{}',
+    })
+    assert.equal(clear.status, 200)
+
+    const openAgain = await fetch(`http://127.0.0.1:${server.port}/api/projects/${projectId}/open`, {
+      method: 'POST',
+      headers: { 'x-synclab-client': 'pw-client' },
+    })
+    assert.equal(openAgain.status, 200)
+    assert.ok(tokenA)
+    console.log('project password protection ok')
+  } finally {
+    for (const peer of peers) peer.close()
+    if (server) await server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function main(): Promise<void> {
   checkLookFolding()
   checkPackets()
@@ -734,6 +856,7 @@ async function main(): Promise<void> {
   await checkArchive()
   await checkProjects()
   await checkMap()
+  await checkPasswordProtection()
   const dir = await mkdtemp(path.join(tmpdir(), 'synclab-'))
   let server: RunningServer | null = null
   const peers: Peer[] = []
@@ -1743,13 +1866,13 @@ async function main(): Promise<void> {
 
     ctl.send({ type: 'setStandby', cueId: 'cue-blackout' })
     await ctl.until('blackout standby', () => ctl.latestState()?.live.standbyCueId === 'cue-blackout')
-    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 0 }])
+    await sendOsc(server.oscListen, '/plab/go', [{ type: 'f', value: 0 }])
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-blackout', 'a release does not fire')
     assert.equal(ctl.latestState()?.live.oscCueId, 'cue-bars', 'a release does not mark another cue')
     left.mark()
-    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
-    await sendOsc(server.oscListen, '/synclab/go', [{ type: 'f', value: 1 }])
+    await sendOsc(server.oscListen, '/plab/go', [{ type: 'f', value: 1 }])
+    await sendOsc(server.oscListen, '/plab/go', [{ type: 'f', value: 1 }])
     await ctl.until('osc go', () => ctl.latestState()?.live.standbyCueId === 'cue-bars')
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(ctl.latestState()?.live.standbyCueId, 'cue-bars', 'holding go does not fire the next cue')
@@ -1757,11 +1880,11 @@ async function main(): Promise<void> {
     assert.equal(left.since('fire').filter((msg) => msg.type === 'fire' && msg.cueId === 'cue-blackout').length, 1)
 
     left.mark()
-    await sendOsc(server.oscListen, '/synclab/cue', [{ type: 's', value: 'Color bars' }])
+    await sendOsc(server.oscListen, '/plab/cue', [{ type: 's', value: 'Color bars' }])
     await left.until('osc cue by name', () => left.since('fire').some((msg) => msg.type === 'fire' && msg.cueId === 'cue-bars'))
     await ctl.until('named cue advanced', () => ctl.latestState()?.live.standbyCueId === afterBars)
     assert.equal(ctl.latestState()?.live.oscCueId, 'cue-bars')
-    await sendOsc(server.oscListen, '/synclab/panic', [])
+    await sendOsc(server.oscListen, '/plab/panic', [])
     await ctl.until('osc panic', () => ctl.latestState()?.live.looks['stage-left'] === null && ctl.latestState()?.live.standbyCueId === afterBars)
     console.log('osc cue trigger ok')
 
@@ -1875,6 +1998,85 @@ async function main(): Promise<void> {
     assert.equal(left.since('panic').length, 0, 'the other client\'s outputs stay up')
     const sideId = side.latestState()?.live.activeProjectId
     assert.ok(sideId)
+    const houseStandby = ctl.latestState()?.live.standbyCueId
+    assert.ok(houseStandby)
+    side.send({ type: 'setStandby', cueId: 'cue-blackout' })
+    await side.until('side blackout standby', () => side.latestState()?.live.standbyCueId === 'cue-blackout')
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    await sendOsc(server.oscListen, `/plab/${sideId}/go`, [{ type: 'f', value: 1 }])
+    await side.until('project-id osc go', () => side.latestState()?.live.standbyCueId === 'cue-bars')
+    assert.equal(ctl.latestState()?.live.standbyCueId, houseStandby, 'scoped OSC must not move house standby')
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    await sendOsc(server.oscListen, `/plab/project/${sideId}/panic`, [])
+    await side.until('project-scoped panic', () => side.latestState()?.live.looks['stage-left'] === null)
+    assert.equal(ctl.latestState()?.live.standbyCueId, houseStandby)
+    side.send({ type: 'updateCue', cueId: 'cue-bars', oscTrigger: '/side/unique' })
+    await side.until('side osc trigger stored', () => side.latestState()?.show.cues.find((cue) => cue.id === 'cue-bars')?.oscTrigger === '/side/unique')
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    await sendOsc(server.oscListen, '/side/unique', [])
+    await side.until('unique custom trigger hits side', () => side.latestState()?.live.oscCueId === 'cue-bars')
+    assert.equal(ctl.latestState()?.live.standbyCueId, houseStandby, 'unique custom OSC stays on its project')
+    console.log('project-scoped osc ok')
+
+    const houseMapPath = path.join(dir, 'projects', adaProject, 'map.json')
+    const sideMapPath = path.join(dir, 'projects', sideId, 'map.json')
+    const houseMapBefore = await readFile(houseMapPath, 'utf8').catch(() => '')
+    const sideMapDoc = {
+      assets: [],
+      projectors: {
+        sideP1: {
+          name: 'Side Beam',
+          resolution: { w: 1280, h: 720 },
+          groups: [{ id: 'side-scene', name: 'Side Scene', layers: [{ id: 'side-layer', src: 'side-only' }], transition: 'cut', transDuration: 0 }],
+          activeGroupId: 'side-scene',
+        },
+      },
+      virtualProjectors: {},
+    }
+    side.send({ type: 'saveMap', map: sideMapDoc, preview: false })
+    await side.until('side map outputs', () => (side.latestState()?.show.outputs.filter((output) => output.kind === 'map').length ?? 0) === 1)
+    assert.equal(await readFile(houseMapPath, 'utf8').catch(() => ''), houseMapBefore, 'side saveMap must not rewrite house map.json')
+    const sideOnDisk = JSON.parse(await readFile(sideMapPath, 'utf8')) as { projectors: { sideP1?: { name?: string; outputId?: string } } }
+    assert.equal(sideOnDisk.projectors.sideP1?.name, 'Side Beam')
+    assert.equal((ctl.latestState()?.show.outputs.filter((output) => output.kind === 'map').length ?? 0), 0, 'house show must not gain side map outputs')
+    const sideMapOut = side.latestState()?.show.outputs.find((output) => output.kind === 'map' && output.name === 'Side Beam')
+    assert.ok(sideMapOut)
+    assert.equal(sideOnDisk.projectors.sideP1?.outputId, sideMapOut.id)
+    const sideProj = new Peer(server.port)
+    peers.push(sideProj)
+    await sideProj.open()
+    sideProj.send({ type: 'hello', role: 'output', outputId: sideMapOut.id, projectId: sideId })
+    await side.until('side projector joined', () => clients(side, sideMapOut.id) === 1)
+    side.send({ type: 'addCue' })
+    await side.until('side map cue', () => side.latestState()?.show.cues.some((cue) => cue.name === 'New cue') ?? false)
+    const sideMapCue = side.latestState()?.show.cues.find((cue) => cue.name === 'New cue')
+    assert.ok(sideMapCue)
+    side.send({ type: 'updateCue', cueId: sideMapCue.id, name: 'Side Map' })
+    side.send({ type: 'addAction', cueId: sideMapCue.id, outputId: '', kind: 'map' })
+    await side.until('side map action', () => side.latestState()?.show.cues.find((cue) => cue.id === sideMapCue.id)?.actions.some((action) => action.kind === 'map') ?? false)
+    const sideMapAction = side.latestState()?.show.cues.find((cue) => cue.id === sideMapCue.id)?.actions.find((action) => action.kind === 'map')
+    assert.ok(sideMapAction)
+    side.send({ type: 'updateAction', cueId: sideMapCue.id, actionId: sideMapAction.id, patch: { surfaceId: 'sideP1', sceneId: 'side-scene' } })
+    side.send({ type: 'setStandby', cueId: sideMapCue.id })
+    await side.until('side map standby', () => side.latestState()?.live.standbyCueId === sideMapCue.id)
+    await sideProj.until('side map armed', () =>
+      sideProj.messages.some(
+        (msg) => msg.type === 'arm' && msg.cueId === sideMapCue.id && msg.mapSlice?.projectorId === 'sideP1',
+      ),
+    )
+    left.mark()
+    sideProj.mark()
+    // Release the earlier /plab/<id>/go hold, then fire via the project/… form (distinct OSC key).
+    await sendOsc(server.oscListen, `/plab/${sideId}/go`, [{ type: 'f', value: 0 }])
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    await sendOsc(server.oscListen, `/plab/project/${sideId}/go`, [{ type: 'f', value: 1 }])
+    await sideProj.until('side map fire', () =>
+      sideProj.since('fire').some((msg) => msg.type === 'fire' && msg.mapSlice?.projectorId === 'sideP1'),
+    )
+    assert.equal(left.since('fire').length, 0, 'house screen must not receive the other project\'s map GO')
+    assert.equal(ctl.latestState()?.live.standbyCueId, houseStandby, 'side map OSC must leave house standby')
+    console.log('concurrent map isolation ok')
+
     ctl.send({ type: 'renameShow', name: 'Ada Only' })
     await ctl.until('ada rename stays local', () => ctl.latestState()?.show.name === 'Ada Only')
     await new Promise((resolve) => setTimeout(resolve, 80))
